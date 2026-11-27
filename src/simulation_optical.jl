@@ -581,7 +581,6 @@ function input_option(::ClockedOpticalMode, configuration, science)
 end
 function finish_optical(configuration, science, execution)
     wire = configuration.pipewire
-    ExternalPupil.warmup!(execution)
     options = ExternalPupil.stream_options(
         science,
         wire.pupil_node_name,

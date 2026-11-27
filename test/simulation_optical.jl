@@ -299,8 +299,9 @@ function test_preparation()
                 prepared.science.plant.observations.camera.chopping.unfringed
             @test all(iszero, prepared.execution.frames[1])
             @test all(iszero, config.graphs[Symbol("optical-main")].bindings.pupil_opd)
-            # Warmup resets detector RNG: independent preparations produce exact draws.
+            # Explicit offline warmup restores the detector RNG to cold preparation.
             second = Simulation.prepare(config)
+            ExternalPupil.warmup!(second.execution)
             packet = zeros(Float32, 2, 4, 4)
             packet[2, :, :] .= 1
             outputs = []
@@ -321,11 +322,26 @@ function test_preparation()
             end
             @test outputs == other
             @test length(outputs) == 2
+            camera = only(row for row in outputs if first(row) === :camera)
+            @test camera[3].sequence == 1
+            @test camera[3].chopped_image_kind === :fringed
             product.path["sensor"]["schema"] = "wrong/1"
             @test_throws PipeWireHILError Simulation.prepare(Simulation.load(save(product)))
             # Matching wire declarations cannot rename the actual AOS output.
             product.path["response"]["frame_schema"] = "wrong/1"
             @test_throws PipeWireHILError Simulation.prepare(Simulation.load(save(product)))
+        end
+        mktempdir() do directory
+            product = bundle(directory)
+            product.root["optical"]["paths"]["second"] = merge(
+                product.path, Dict("exposure_duration_ns" => 4097)
+            )
+            product.root["pipewire"]["sensor_node_names"]["second"] = "second"
+            # These independent exposure windows exceed the synthetic workload cap.
+            prepared = Simulation.prepare(Simulation.load(save(product)))
+            @test prepared.execution.sequence == 0
+            @test prepared.science.plant.state.domain === nothing
+            @test_throws ArgumentError ExternalPupil.warmup!(prepared.execution)
         end
         mktempdir() do directory
             product = bundle(directory)

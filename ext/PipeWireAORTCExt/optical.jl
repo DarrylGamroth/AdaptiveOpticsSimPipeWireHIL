@@ -237,7 +237,7 @@ end
 
 (check::OpticalPreparationCheck)() = check.check()
 
-function prepare_optical_startup(options, mode::OpticalMode, owner_check; warmup = true)
+function prepare_optical_startup(options, mode::OpticalMode, owner_check)
     check = OpticalPreparationCheck(owner_check)
     options = merge(options, (; owner_check = check))
     Configuration.verify_external_pupil_declaration(options)
@@ -252,13 +252,7 @@ function prepare_optical_startup(options, mode::OpticalMode, owner_check; warmup
         command_limit = clocked ? options.command_limit : Inf,
         pacing_period_ns = clocked ? options.pacing_period_ns : 0,
     )
-    if warmup
-        @info "Warming up optical execution" owner=options.control_node
-        timing = @timed ExternalPupil.warmup!(execution; check)
-        @info "Optical execution warmed up" owner=options.control_node wall_seconds=timing.time compile_seconds=timing.compile_time
-    else
-        check()
-    end
+    check()
     return execution
 end
 
@@ -276,10 +270,7 @@ function run_source!(mode::OpticalMode, options, config)
     idle_strategy = options.idle_strategy
     # Pass the same configuration fields and owner label as the offline entry point.
     cold_options = merge(config, (; control_node = options.control_node))
-    # Unpaced CPU playback can initialize on its first real exposure. The
-    # install-time workload still covers both optical phases for precompilation.
-    warmup = !(mode === Val(6) && options.backend === :cpu && iszero(options.pacing_period_ns))
-    execution = prepare_optical_startup(cold_options, mode, options.owner_check; warmup)
+    execution = prepare_optical_startup(cold_options, mode, options.owner_check)
     science = execution.science
     options = merge(options, (; configuration_sha256 = Common.sha256_file(options.config_path)))
     runtime = options.bootstrap_runtime

@@ -27,7 +27,12 @@ arguments to this method.
 """
 function managed_main end
 
-"Prepare and warm a managed CPU optical configuration without connecting to PipeWire."
+"""
+    prepare_optical_startup(config)
+
+Prepare a managed CPU optical configuration for installation or offline
+qualification. Open no PipeWire streams and advance no optical samples.
+"""
 function prepare_optical_startup end
 
 "Prepare and warm a sealed managed CPU lockstep configuration without connecting to PipeWire."
