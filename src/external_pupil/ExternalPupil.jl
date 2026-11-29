@@ -171,8 +171,7 @@ function feed!(emit, plant, packet::Array{Float32,3}, receipt)
     )
 end
 
-# Runtime startup exercises the same feed and emitter as acquisition. Publication
-# remains disabled until all synthetic optical/response history has been reset.
+# Offline qualification uses the acquisition feed with a quiet emitter.
 # Detector graph reset restores its construction RNG seed (Host or counter RNG).
 function warmup!(emit, science, packet, frames, buffers; check = () -> nothing)
     durations = map(exposure -> exposure.duration_ns, values(science.plant.exposures))
@@ -362,8 +361,8 @@ end
 
 Own buffers for a prepared `science` containing `plant`, `pupil`, `sensors` and
 `chopping`. Clocked science also contains the result of `prepare_clocked_source`.
-Preparation opens no streams and consumes no scientific samples. Call `warmup!`
-before admission and `prepare_transport!` after streams have been opened.
+Preparation opens no streams and consumes no scientific samples. Call
+`prepare_transport!` after opening streams. Use `warmup!` for offline qualification.
 """
 function prepare(
     science;
@@ -507,7 +506,13 @@ function (emit::LiveEmitter)(name, image, metadata)
     return nothing
 end
 
-"Exercise prepared optics and restore initial model, exposure and detector state."
+"""
+    warmup!(execution; check=()->nothing)
+
+Exercise prepared optics with synthetic inputs for offline qualification.
+Keep transport closed and use a fresh execution. Restore initial model,
+exposure and detector state after the workload.
+"""
 function warmup!(execution::Execution; check = () -> nothing)
     try
         if execution.clocked
@@ -539,8 +544,7 @@ function prepare_transport!(execution::Execution, streams)
     input = execution.clocked ? execution.incoming_command : execution.packet
     publisher = ExposurePublisher(streams)
     emit = emitter(execution, publisher)
-    # Quiet warmup has a different concrete emitter. Compile the actual live
-    # AOS path without stepping optics or staging synthetic exposures.
+    # Compile the concrete live emitter and AOS path before acquisition starts.
     if execution.clocked
         precompile(
             Core.kwcall,

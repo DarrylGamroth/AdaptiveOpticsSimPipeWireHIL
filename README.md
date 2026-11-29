@@ -18,7 +18,7 @@ Julia project, then add the package from the registry.
 ```julia
 using Pkg
 Pkg.Registry.add(url="https://github.com/DarrylGamroth/PackageRegistry.git")
-Pkg.add(name="AdaptiveOpticsSimPipeWireHIL", version=v"0.5.12")
+Pkg.add(name="AdaptiveOpticsSimPipeWireHIL", version=v"0.5.13")
 Pkg.build("AdaptiveOpticsSimPipeWireHIL")
 ```
 
@@ -48,9 +48,20 @@ include(joinpath(dirname(Base.find_package("AdaptiveOpticsSimPipeWireHIL")), "ma
 For a standalone simulation, load and prepare an exported simulation bundle
 with `Simulation.load` and `Simulation.prepare`. Pass the prepared simulation
 to `Simulation.run!` and supply a callback to link the PipeWire endpoints and
-control execution.
+control execution. Optical startup prepares the model and buffers. The first
+live inputs produce the first camera exposures.
 
 ## Tests
+
+For offline qualification of a managed CPU optical configuration, run the
+synthetic exposures on a fresh execution before opening PipeWire streams.
+The warmup exercises the detector and chopping paths and resets the model.
+
+```julia
+using PipeWireAORTC, ThreadPinning
+using AdaptiveOpticsSimPipeWireHIL: ExternalPupil, Simulation
+ExternalPupil.warmup!(Simulation.prepare_optical_startup("simulation.conf"))
+```
 
 From the package checkout on Linux, add the registry above and run
 `Pkg.instantiate(); Pkg.build("AdaptiveOpticsSimPipeWireHIL"); Pkg.test(coverage=true)`
