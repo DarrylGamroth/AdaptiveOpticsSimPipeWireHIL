@@ -3,6 +3,7 @@ module Simulation
 
 using AdaptiveOpticsSim.AlgorithmGraphs
 using AdaptiveOpticsSim.Backends: HostComputeDevice
+import Clocks
 using FITSIO: FITS
 using PipeWireAO: SPA
 using SHA: sha256
@@ -13,6 +14,7 @@ using ..AdaptiveOpticsSimPipeWireHIL:
     PipeWireHILError,
     prepare_pipewire_hil,
     exchange_frame!,
+    step_free_running!,
     start!
 
 public AbstractConfiguration, Configuration, OpticalConfiguration, load, prepare, run!, managed_main
@@ -385,10 +387,12 @@ end
 
 """
     prepare(configuration; target=HostComputeDevice(),
-        execution=StreamGraphExecution(), node_types=builtin_graph_node_types())
+        execution=StreamGraphExecution(), node_types=builtin_graph_node_types(),
+        acquisition=:lockstep)
 
 Prepare owned numerical arrays, an AOS graph/HIL boundary and model-time driver.
-This opens no core and creates no session authority. Returns `definition`,
+Select `:free_running` to hold each complete command across exposures. This
+opens no core and creates no session authority. Returns `definition`,
 `graph`, `boundary`, `driver`, and the native transport `configuration`.
 """
 function prepare(
@@ -396,12 +400,17 @@ function prepare(
     target = HostComputeDevice(),
     execution = StreamGraphExecution(),
     node_types = builtin_graph_node_types(),
+    acquisition::Symbol = :lockstep,
 )
+    acquisition in (:lockstep, :free_running) ||
+        failure("acquisition must be :lockstep or :free_running")
     bindings = map(copy, configuration.bindings)
     definition = load_algorithm_graph(document(configuration.graph); bindings, node_types)
     foreach(node -> validate_period(node.config, configuration.period_ns), definition.nodes)
     graph = prepare_algorithm_graph(definition; target, execution)
-    boundary = prepare_graph_hil_boundary(
+    prepare_boundary = acquisition === :lockstep ?
+        prepare_graph_hil_boundary : prepare_graph_calibration_boundary
+    boundary = prepare_boundary(
         graph;
         command_input = configuration.command_input,
         frame_output = configuration.frame_output,
@@ -413,9 +422,13 @@ function prepare(
 end
 
 """
-    run!(control, prepared; frames, idle_strategy)
+    run!(control, prepared; frames, idle_strategy, pacing_period_ns=0, clock)
 
-Open and close HIL transport around at most `frames` exchanges. The caller's
+Open and close HIL transport around at most `frames` model steps. A prepared
+graph HIL boundary exchanges one command per frame. A prepared calibration
+boundary uses free-running acquisition and holds the latest complete command.
+An optional wall pacing period in nanoseconds leaves model time unchanged.
+The caller's
 `control(prepared, transport)::Bool` first admits the inactive endpoints, then
 runs before each exchange: `true` proceeds, `false` stops. The caller owns
 links and admission; configured transport timeouts bound exchange waits.
@@ -425,22 +438,44 @@ The optional `idle_strategy` overrides the enclosing simulation policy or the
 `PIPEWIREAO_SIM_IDLE_STRATEGY` setting.
 No acquisition identity is fabricated for peers that cannot preserve it.
 """
-function run!(control, prepared; frames::Integer, idle_strategy = SimRunner.configured_strategy())
+function run!(
+    control, prepared;
+    frames::Integer,
+    idle_strategy = SimRunner.configured_strategy(),
+    pacing_period_ns::Integer = 0,
+    clock::Clocks.AbstractNanoClock = Clocks.SystemNanoClock(),
+)
     count = integer(frames, "frames", typemax(Int))
+    !(pacing_period_ns isa Bool) && 0 <= pacing_period_ns <= typemax(Int64) ||
+        failure("pacing_period_ns must fit nonnegative signed nanoseconds")
+    period = Int64(pacing_period_ns)
+    free_running = prepared.boundary isa AlgorithmGraphs.PreparedGraphCalibrationBoundary
     admitted = Ref(false)
     completed = Ref(0)
+    deadline = Ref(Int64(0))
     transport = prepare_pipewire_hil(prepared.boundary, prepared.configuration)
     try
         SimRunner.run!(idle_strategy) do
             if !admitted[]
                 control(prepared, transport)::Bool || return nothing
                 start!(transport)
+                period == 0 || (deadline[] = Clocks.time_nanos(clock))
                 admitted[] = true
             end
             completed[] == count && return nothing
+            period != 0 && Clocks.time_nanos(clock) < deadline[] && return 0
             control(prepared, transport)::Bool || return nothing
-            exchange_frame!(transport, prepared.driver; idle_strategy)
+            if free_running
+                step_free_running!(transport, prepared.driver)
+            else
+                exchange_frame!(transport, prepared.driver; idle_strategy)
+            end
             completed[] += 1
+            if period != 0 && completed[] < count
+                deadline[] = SimRunner.next_deadline(
+                    deadline[], period, Clocks.time_nanos(clock)
+                )
+            end
             return 1
         end
         return completed[]

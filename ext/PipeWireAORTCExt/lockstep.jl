@@ -46,17 +46,6 @@ function completed_frame_timing(timings::NamedTuple)
     )
 end
 
-# Pacing skips elapsed wall periods without skipping scientific model steps.
-function next_deadline(deadline::Int64, period::Int64, now::Int64)
-    period > 0 || throw(ArgumentError("pacing period must be positive"))
-    candidate = widen(deadline) + period
-    missed = now >= candidate ? div(widen(now) - candidate, period) + 1 : Int128(0)
-    result = candidate + missed * period
-    typemin(Int64) <= result <= typemax(Int64) ||
-        throw(OverflowError("source pacing deadline exceeds signed nanoseconds"))
-    return Int64(result)
-end
-
 command_mirror_properties(options, ::AbstractString, properties) = properties
 function command_mirror_properties(options, names::NamedTuple, properties)
     return NamedTuple{keys(names)}(

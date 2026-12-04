@@ -2,6 +2,7 @@ module PipeWireAORTCExt
 
 using AdaptiveOpticsSimPipeWireHIL
 using AdaptiveOpticsSimPipeWireHIL: Simulation, ExternalPupil, SimRunner
+using AdaptiveOpticsSimPipeWireHIL.SimRunner: next_deadline
 using AdaptiveOpticsSim.AlgorithmGraphs
 using AdaptiveOpticsSim: Backends
 using AdaptiveOpticsSim.Optics: with_propagation_checkpoint

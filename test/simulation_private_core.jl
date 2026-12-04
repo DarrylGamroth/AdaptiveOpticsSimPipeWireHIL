@@ -89,8 +89,11 @@ end
             product = write_bundle(directory)
             product.manifest["pipewire"]["remote"] = remote
             configuration = Simulation.load(save(product))
-            for decision in (:stop, :fail, :control_fail, :run)
-                prepared = Simulation.prepare(configuration)
+            for (acquisition, decision) in (
+                (:lockstep, :stop), (:lockstep, :fail), (:lockstep, :control_fail),
+                (:lockstep, :run), (:free_running, :run),
+            )
+                prepared = Simulation.prepare(configuration; acquisition)
                 opened = nothing
                 link = nothing
                 calls = 0
@@ -112,7 +115,9 @@ end
                             control, prepared; frames = 3
                         )
                     else
-                        completed = Simulation.run!(control, prepared; frames = 3)
+                        completed = Simulation.run!(
+                            control, prepared; frames = 3, pacing_period_ns = 1_000_000
+                        )
                         @test completed == (decision === :run ? 3 : 0)
                         @test calls == (decision === :run ? 4 : 1)
                     end
