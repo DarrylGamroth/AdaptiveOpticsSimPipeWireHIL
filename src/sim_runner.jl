@@ -21,6 +21,17 @@ configured_strategy() = isassigned(ACTIVE) ? ACTIVE[] : strategy()
 name(::Agent.YieldingIdleStrategy) = "yielding"
 name(::Agent.BusySpinIdleStrategy) = "busy-spin"
 
+# Skip elapsed wall periods without skipping scientific model steps.
+function next_deadline(deadline::Int64, period::Int64, now::Int64)
+    period > 0 || throw(ArgumentError("pacing period must be positive"))
+    candidate = widen(deadline) + period
+    missed = now >= candidate ? div(widen(now) - candidate, period) + 1 : Int128(0)
+    result = candidate + missed * period
+    typemin(Int64) <= result <= typemax(Int64) ||
+        throw(OverflowError("source pacing deadline exceeds signed nanoseconds"))
+    return Int64(result)
+end
+
 """Wait once for an outstanding frame or command while permitting Julia GC."""
 @inline function idle!(selected::Strategy)
     GC.safepoint()

@@ -1,6 +1,7 @@
 module SimulationTests
 
 using Test
+import Clocks
 using FITSIO: FITS
 using SHA: sha256
 import YAML
@@ -19,6 +20,11 @@ function HIL.exchange_frame!(transport::StandaloneTransport, ::Nothing; idle_str
     return nothing
 end
 Base.close(transport::StandaloneTransport) = push!(transport.events, :close)
+
+mutable struct SteppingClock <: Clocks.AbstractNanoClock
+    now::Int64
+end
+Clocks.time_nanos(clock::SteppingClock) = (clock.now += 10)
 
 @testset "standalone lockstep policy and finite controls" begin
     withenv("PIPEWIREAO_SIM_IDLE_STRATEGY" => "busy-spin") do
@@ -57,6 +63,26 @@ Base.close(transport::StandaloneTransport) = push!(transport.events, :close)
         end
         @test transport.events == [:control, :close]
     end
+end
+
+@testset "Portable HIL wall pacing skips elapsed slots" begin
+    transport = StandaloneTransport(Symbol[])
+    prepared = (; boundary = transport, configuration = nothing, driver = nothing)
+    clock = SteppingClock(0)
+    ticks = Int64[]
+    completed = Simulation.run!(prepared; frames = 2, pacing_period_ns = 10, clock) do _, streams
+        if :start in streams.events
+            push!(ticks, clock.now)
+            clock.now += 30
+        end
+        return true
+    end
+    @test completed == 2
+    @test ticks == [20, 70]
+    @test transport.events == [:start, :exchange, :exchange, :close]
+    @test_throws PipeWireHILError Simulation.run!(
+        (_, _) -> true, prepared; frames = 2, pacing_period_ns = -1
+    )
 end
 
 function write_bundle(directory; command_input = "command")

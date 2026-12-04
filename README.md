@@ -48,7 +48,10 @@ include(joinpath(dirname(Base.find_package("AdaptiveOpticsSimPipeWireHIL")), "ma
 For a standalone simulation, load and prepare an exported simulation bundle
 with `Simulation.load` and `Simulation.prepare`. Pass the prepared simulation
 to `Simulation.run!` and supply a callback to link the PipeWire endpoints and
-control execution. Optical startup prepares the model and buffers. The first
+control execution. For a frame/command bundle, select `acquisition=:free_running`
+when preparing to hold the latest complete command. Pass `frames` and, when
+needed, `pacing_period_ns` to limit the run and set its wall cadence.
+Optical startup prepares the model and buffers. The first
 live inputs produce the first camera exposures.
 
 ## Tests
