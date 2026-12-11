@@ -27,6 +27,10 @@ end
     @test cycle_a.completed[] == 1
     @test cycle_b.completed[] == 0
     @test cycle_b.pending
+    idle = AdaptiveOpticsSimPipeWireHIL.SimRunner.current_strategy()
+    @test await_driver_cycle!(() -> nothing, cycle_b, UInt64(10_000_000), idle, UInt64(0)) === false
+    @test cycle_b.pending
+    @test_throws PipeWireHILError require_quiescent_driver_cycle(cycle_b)
     complete_driver_cycle!(cycle_b)
     await_driver_cycle!(() -> nothing, cycle_b, UInt64(10_000_000))
 end

@@ -162,6 +162,31 @@ end
         configuration.command_schema, merge(configuration.command_scale, (tiptilt=5f0,)), allowed)
 end
 
+@testset "no arrival or gap after one receipt preserves that port" begin
+    adapter = AdaptiveOpticsSimPipeWireHIL
+    (; states, sequence) = outstanding_multi_command()
+    state = states.tiptilt
+    receive_test_command!(state, Float32[7], sequence, Int64(120))
+    retained = copy(state.command)
+    buffer = FakeArrayBuffer((1,))
+    stream = FakeArrayStream()
+    callback = adapter.CommandProcess(state, buffer)
+    stream.available = false
+    @test isnothing(callback(stream))
+    @test stream.queued == 0
+    stream.available = true
+    buffer.header = BufferHeader(SPA.META_HEADER_FLAG_GAP, UInt32(0), Int64(1), Int64(0), sequence)
+    @test isnothing(callback(stream))
+    @test stream.queued == 1 && !stream.borrowed
+    buffer.flags = UInt32(SPA.CHUNK_FLAG_CORRUPTED)
+    @test_throws PipeWireHILError callback(stream)
+    @test stream.queued == 2 && stream.returned == 0 && !stream.borrowed
+    @test state.command_ready[] == sequence && state.command == retained
+    @test iszero(states.woofer.command_ready[])
+    @test_throws PipeWireHILError receive_test_command!(state, Float32[9], sequence, Int64(125))
+    @test state.command == retained
+end
+
 @testset "coherent command set adoption and reordered callbacks" begin
     adapter = AdaptiveOpticsSimPipeWireHIL
     fixture = outstanding_multi_command()
@@ -174,12 +199,22 @@ end
     @test_throws PipeWireHILError adapter._adopt_received_command!(adopt_hil_command!,
         boundary, states, nothing, sequence)
     @test boundary.command_input == initial
+    idle = adapter.SimRunner.current_strategy()
+    no_retry = () -> error("an expired command must not retrigger the driver")
+    @test isnothing(adapter._await_command_set(no_retry, values(states), sequence,
+        UInt64(1_000_000), idle, UInt64(0)))
+    @test boundary.command_input == initial
     @test_throws PipeWireHILError adapter._await_command_set(() -> nothing, values(states),
         sequence, UInt64(1_000_000))
     @test boundary.command_input == initial
     @test_throws PipeWireHILError adapter._reset_exchange_state!(states)
     @test_throws AlgorithmGraphs.AlgorithmGraphError step_hil_frame!(boundary)
     receive_test_command!(states.tweeter, Float32[3, 4, 5], sequence, Int64(140))
+    @test isnothing(adapter._await_command_set(no_retry, values(states), sequence,
+        UInt64(1_000_000), idle, UInt64(0)))
+    @test boundary.command_input == initial
+    @test adapter._await_command_set(no_retry, values(states), sequence,
+        UInt64(1_000_000), idle, typemax(UInt64)) == sequence
     @test adapter._await_command_set(() -> nothing, values(states), sequence, UInt64(1)) == sequence
     adapter._adopt_received_command!(adopt_hil_command!, boundary, states, nothing, sequence)
     @test boundary.command_input == (woofer=Float32[2, 4], tweeter=Float32[9, 12, 15], tiptilt=Float32[28])

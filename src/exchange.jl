@@ -31,11 +31,15 @@ function _issue_driver_cycle!(issue!::F, cycle::DriverCycle) where {F}
     return true
 end
 
+_command_expired(::Nothing) = false
+_command_expired(deadline_ns::UInt64) = time_ns() >= deadline_ns
+
 function _await_driver_cycle!(check!::F, cycle::DriverCycle, timeout_ns::UInt64,
-                              idle_strategy=SimRunner.current_strategy()) where {F}
+                              idle_strategy=SimRunner.current_strategy(), deadline_ns=nothing) where {F}
     start = time_ns()
     check_at = start
     while cycle.pending && cycle.completed[] == cycle.epoch
+        _command_expired(deadline_ns) && return false
         if time_ns() >= check_at
             check!()
             check_at = time_ns() + UInt64(1_000_000)
@@ -456,9 +460,9 @@ function (process::FrameProcess)(stream::Stream)
     return nothing
 end
 
-struct CommandProcess{State<:ExchangeState}
+struct CommandProcess{State<:ExchangeState,B}
     state::State
-    buffer::StreamBuffer
+    buffer::B
 end
 
 function _validate_command_sequence(state::ExchangeState, sequence::UInt64)
@@ -543,9 +547,16 @@ function _copy_command!(state::ExchangeState, values::AbstractVector{Float32})
     return nothing
 end
 
-function _command_values(state::ExchangeState, data)
+function _command_present(header_flags, chunk_flags)
+    if !iszero(header_flags & SPA.META_HEADER_FLAG_CORRUPTED) ||
+            !iszero(chunk_flags & SPA.CHUNK_FLAG_CORRUPTED)
+        throw(PipeWireHILError("correction_command", "corrupt command buffer"))
+    end
+    return iszero(header_flags & SPA.META_HEADER_FLAG_GAP) && iszero(chunk_flags & SPA.CHUNK_FLAG_EMPTY)
+end
+
+function _command_values(state::ExchangeState, data, chunk=chunk_info(data))
     _validate_command_storage(state)
-    chunk = chunk_info(data)
     Int(chunk.size) == state.command_bytes || throw(PipeWireHILError(
         "correction_command",
         "received $(chunk.size) bytes; expected $(state.command_bytes)",
@@ -573,20 +584,24 @@ function _receive_command!(
     return nothing
 end
 
-function (process::CommandProcess)(stream::Stream)
+function (process::CommandProcess)(stream)
     state = process.state
-    state.command_ready[] == _NO_SEQUENCE || throw(PipeWireHILError(
-        "correction_command.sequence",
-        "received a second command while one command is awaiting adoption",
-    ))
+    # Another port may still be missing. Only an actual second command
+    # is a duplicate. Empty retries and flagged gaps leave the receipt alone.
     dequeue_buffer!(process.buffer, stream) || return nothing
-    queued = false
     try
         header = buffer_header(process.buffer)
         header === nothing && throw(PipeWireHILError(
             "correction_command.sequence",
             "received buffer has no header sequence",
         ))
+        data = buffer_data(process.buffer)
+        chunk = chunk_info(data)
+        if !_command_present(header.flags, chunk.flags)
+            # A gap has no command or acquisition facts. Recycle it without
+            # satisfying this port or extending the owner’s deadline.
+            return nothing
+        end
         acquisition = metadata_records(process.buffer)
         acquisition === nothing && throw(PipeWireHILError("correction_command.acquisition", "received command lacks metadata records"))
         identity = acquisition_identity(acquisition)
@@ -595,15 +610,15 @@ function (process::CommandProcess)(stream::Stream)
         command_received_nanoseconds = _monotonic_nanoseconds()
         _receive_command!(
             state,
-            _command_values(state, buffer_data(process.buffer)),
+            _command_values(state, data, chunk),
             sequence,
             command_received_nanoseconds,
             acquisition,
         )
-        queue_buffer!(process.buffer, stream)
-        queued = true
     finally
-        queued || return_buffer!(process.buffer, stream)
+        # Input leases are consumed, including invalid samples. Returning
+        # an input to the local dequeue queue would retain the producer lease.
+        queue_buffer!(process.buffer, stream)
     end
     return nothing
 end
@@ -636,6 +651,7 @@ mutable struct PreparedPipeWireHIL{
     applied_command_source::AppliedSource
     image_sources::ImageSources
     image_owner::ImageOwner
+    command_expired::Bool
     started::Bool
     closed::Bool
 end
@@ -650,18 +666,39 @@ function _with_loop_access(f, prepared::PreparedPipeWireHIL)
 end
 
 """
-    frame_command_timing(prepared) -> Union{Nothing, PipeWireFrameCommandTiming}
+    frame_command_timing(prepared)
+    frame_command_timing(prepared, sequence::UInt64)
 
 Return the latest completed source-publication-to-command-receipt observation,
 or `nothing` until a same-sequence command has been received. A named command
-set returns matching per-port timing observations. This is a
-single-frame development-profile observation, not a latency distribution or a
-real-time deadline claim.
+set returns a named tuple with one observation or `nothing` per port.
+
+After `sequence = exchange_frame!(prepared)`, pass that sequence to require
+a complete observation from every port. This form throws `PipeWireHILError`
+if any timestamp is missing or belongs to another sequence. It returns only
+concrete timing records, so callers can collect a coherent set without
+allocating a tuple of optional results. Both forms observe a single exchange.
 """
 frame_command_timing(prepared::PreparedPipeWireHIL) =
     _with_loop_access(prepared) do
         _frame_command_timing(prepared.state)
     end
+
+frame_command_timing(prepared::PreparedPipeWireHIL, sequence::UInt64) =
+    _with_loop_access(prepared) do
+        _frame_command_timing(prepared.state, sequence)
+    end
+
+function _frame_command_timing(state::ExchangeState, sequence::UInt64)
+    timing = _frame_command_timing(state)
+    timing === nothing && throw(PipeWireHILError(
+        "correction_command.sequence", "no completed command timing for sequence $sequence",
+    ))
+    timing.sequence == sequence || throw(PipeWireHILError(
+        "correction_command.sequence", "expected sequence $sequence, received $(timing.sequence)",
+    ))
+    return timing
+end
 
 """Access the source stream under its PipeWire loop lock for bounded control work.
 
@@ -914,6 +951,7 @@ function prepare_pipewire_hil(
             image_owner,
             false,
             false,
+            false,
         )
         common_flags = STREAM_MAP_BUFFERS | STREAM_INACTIVE | STREAM_DONT_RECONNECT
         connect!(
@@ -1021,9 +1059,9 @@ function _set_command_active!(streams, active)
     return nothing
 end
 
-function _wait_for_commands(prepared, sequence, idle_strategy)
+function _wait_for_commands(prepared, sequence, idle_strategy, deadline_ns)
     return _await_command_set(_command_states(prepared.state), sequence,
-        prepared.configuration.timeout_ns, idle_strategy) do
+        prepared.configuration.timeout_ns, idle_strategy, deadline_ns) do
         _with_loop_access(prepared) do
             stream_state(prepared.frame_stream)
             _command_stream_states(prepared.command_stream)
@@ -1036,11 +1074,12 @@ end
 
 # One deadline covers the whole command set, including a missing final port.
 function _await_command_set(retry!::F, states::Tuple, sequence::UInt64, timeout_ns::UInt64,
-                            idle_strategy=SimRunner.current_strategy()) where {F}
+                            idle_strategy=SimRunner.current_strategy(), deadline_ns=nothing) where {F}
     start = time_ns()
     retry_at = start
     while !all(state -> _sequence_complete(state.command_ready, sequence,
             "correction_command.sequence", false), states)
+        _command_expired(deadline_ns) && return nothing
         if time_ns() >= retry_at
             retry!() === false || (retry_at = time_ns() + UInt64(1_000_000))
         end
@@ -1048,10 +1087,13 @@ function _await_command_set(retry!::F, states::Tuple, sequence::UInt64, timeout_
             "correction_command.sequence", "command set $sequence did not complete before the development timeout"))
         SimRunner.idle!(idle_strategy)
     end
-    return sequence
+    return _command_expired(deadline_ns) ? nothing : sequence
 end
 
 _frame_command_timing(states::NamedTuple) = map(_frame_command_timing, states)
+_frame_command_timing(states::NamedTuple, sequence::UInt64) =
+    map(state -> _frame_command_timing(state, sequence), states)
+
 function _require_quiescent_exchange(states::NamedTuple)
     foreach(_require_quiescent_exchange, values(states))
     return nothing
@@ -1187,8 +1229,9 @@ function _wait_for_exchange_poll!(idle_strategy)
     return nothing
 end
 
-function _await_driver_cycle!(prepared::PreparedPipeWireHIL, idle_strategy)
-    return _await_driver_cycle!(prepared.driver_cycle, prepared.configuration.timeout_ns, idle_strategy) do
+function _await_driver_cycle!(prepared::PreparedPipeWireHIL, idle_strategy, deadline_ns=nothing)
+    return _await_driver_cycle!(prepared.driver_cycle, prepared.configuration.timeout_ns,
+                               idle_strategy, deadline_ns) do
         _with_loop_access(prepared) do
             stream_state(prepared.frame_stream)
             _command_stream_states(prepared.command_stream)
@@ -1225,7 +1268,8 @@ function _stage_frame_transport!(state::ExchangeState)
 end
 
 """
-    exchange_frame!(prepared[, model_time_driver]; timing=nothing, idle_strategy) -> sequence
+    exchange_frame!(prepared[, model_time_driver]; timing=nothing, idle_strategy,
+                    command_deadline_ns=nothing) -> sequence or nothing
 
 Step one complete AOS frame, publish it, wait for the same-sequence complete
 correction command on every declared port, and adopt that complete command set
@@ -1236,20 +1280,32 @@ An optional caller-owned [`PipeWireExchangeTiming`](@ref) records bounded phase
 timestamps on the exchange owner thread. It is invalidated on entry, and its
 generation/sequence are assigned only after successful command adoption.
 The optional `idle_strategy` controls the exchange owner's completion waits.
+
+An optional absolute `command_deadline_ns::UInt64` in the local `time_ns()` clock
+bounds waiting for the command set after frame publication and gates entry to
+adoption. It cannot interrupt frame production, native calls or adoption itself.
+An expired deadline returns `nothing` without adopting. If the frame has already
+been submitted, the response remains outstanding. Close and recreate the
+endpoints before continuing. No late response may satisfy a later exchange.
+The default retains the development timeout and its exception behavior.
 """
 function exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver=nothing;
         timing::Union{Nothing,PipeWireExchangeTiming}=nothing,
-        idle_strategy=SimRunner.current_strategy())
-    return _exchange_frame!(prepared, model_time_driver, timing, idle_strategy)
+        idle_strategy=SimRunner.current_strategy(),
+        command_deadline_ns::Union{Nothing,UInt64}=nothing)
+    return _exchange_frame!(prepared, model_time_driver, timing, idle_strategy, command_deadline_ns)
 end
 
-function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timing, idle_strategy)
+function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timing, idle_strategy, deadline_ns)
     prepared.free_running === nothing ||
         throw(ArgumentError("Use step_free_running! with a held-command boundary"))
     _begin_exchange_timing!(timing)
     prepared.closed && throw(PipeWireHILError("lifecycle", "HIL endpoints are closed"))
     prepared.started || throw(PipeWireHILError("lifecycle", "HIL endpoints are not started"))
+    prepared.command_expired && throw(PipeWireHILError("lifecycle",
+        "a command expired with a frame outstanding; close and recreate the endpoints"))
     _require_model_time_driver(prepared.frame_loan, model_time_driver)
+    _command_expired(deadline_ns) && return nothing
     _wait_for_frame_driver(prepared, idle_strategy)
     _await_driver_cycle!(prepared, idle_strategy)
     _exchange_timestamp!(timing, Val(:ready_ns))
@@ -1261,14 +1317,23 @@ function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timi
     all(port -> port.command_ready[] == _NO_SEQUENCE, _command_states(prepared.state)) ||
         throw(PipeWireHILError("correction_command.sequence", "a prior command has not been adopted"))
 
+    _command_expired(deadline_ns) && return nothing
     sequence = _step_and_publish_frame!(prepared, model_time_driver, timing, prepared.frame_loan, idle_strategy)
-    _wait_for_commands(prepared, sequence, idle_strategy)
-    _await_driver_cycle!(prepared, idle_strategy)
+    received = _wait_for_commands(prepared, sequence, idle_strategy, deadline_ns)
+    if received !== nothing
+        _await_driver_cycle!(prepared, idle_strategy, deadline_ns)
+    end
     # Readiness can already be complete when the owner starts waiting. Check
     # stored native callback failures even when no polling iteration was needed.
     _with_loop_access(prepared) do
         stream_state(prepared.frame_stream)
         _command_stream_states(prepared.command_stream)
+    end
+    if received === nothing || _command_expired(deadline_ns)
+        # No rollback of a published frame. Preserve all outstanding receipts
+        # and cycle ownership until teardown, including a late final callback.
+        prepared.command_expired = true
+        return nothing
     end
     _exchange_timestamp!(timing, Val(:adoption_started_ns))
     _adopt_received_command!(adopt_hil_command!, prepared.boundary, prepared.state,
@@ -1443,6 +1508,8 @@ function reset_pipewire_hil!(prepared::PreparedPipeWireHIL, model_time_driver=no
     prepared.closed && throw(PipeWireHILError("lifecycle", "HIL endpoints are closed"))
     prepared.free_running === nothing ||
         return _reset_free_running!(prepared, model_time_driver, idle_strategy)
+    prepared.command_expired && throw(PipeWireHILError("lifecycle",
+        "cannot reset an exchange with an expired command"))
     _require_model_time_driver(prepared.frame_loan, model_time_driver)
     _with_loop_access(prepared) do
         state = prepared.state

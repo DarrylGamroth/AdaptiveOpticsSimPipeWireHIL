@@ -229,7 +229,7 @@ end
 
 function _test_live_partial_command_set(core_name)
     adapter = AdaptiveOpticsSimPipeWireHIL
-    for outcome in (:delayed, :missing, :duplicate)
+    for outcome in (:delayed, :expired, :missing, :duplicate)
         @testset "native partial command set: $outcome" begin
             boundary = multi_command_boundary()
             initial = map(copy,boundary.command_input)
@@ -241,7 +241,15 @@ function _test_live_partial_command_set(core_name)
             try
                 native = _prepare_live_multi_producer(prepared,callback)
                 start!(prepared)
-                waiting = @async exchange_frame!(prepared)
+                timing = PipeWireExchangeTiming()
+                if outcome == :expired
+                    @test isnothing(exchange_frame!(prepared; timing, command_deadline_ns=UInt64(0)))
+                    @test !prepared.command_expired && iszero(callback.received[])
+                    deadline = time_ns() + UInt64(500_000_000)
+                    waiting = @async exchange_frame!(prepared; timing, command_deadline_ns=deadline)
+                else
+                    waiting = @async exchange_frame!(prepared)
+                end
                 _wait_for_hil_condition() do
                     return istaskdone(waiting) || (prepared.state.woofer.command_ready[] == 1 &&
                         prepared.state.tweeter.command_ready[] == 1)
@@ -270,6 +278,28 @@ function _test_live_partial_command_set(core_name)
                     @test boundary.command_input == (woofer=Float32[22,24],
                         tweeter=Float32[63,66,69],tiptilt=Float32[124])
                     @test all(state -> state.command_ready[] == 0,values(prepared.state))
+                elseif outcome == :expired
+                    @test isnothing(fetch(waiting))
+                    @test time_ns() >= deadline && prepared.command_expired
+                    @test iszero(timing.sequence) && iszero(timing.adoption_started_ns)
+                    # Deliver the outstanding reply in a later native cycle,
+                    # without publishing a second exposure or adopting it.
+                    callback.release_last[] = true
+                    _wait_for_hil_condition() do
+                        prepared.state.tiptilt.command_ready[] == 1 && return true
+                        with_thread_loop_lock(prepared.loop) do _
+                            adapter._issue_driver_cycle!(prepared.driver_cycle) do
+                                trigger_process!(prepared.frame_stream)
+                            end
+                        end
+                        return false
+                    end
+                    @test all(state -> state.command_ready[] == 1, values(prepared.state))
+                    @test boundary.command_input == initial
+                    @test AlgorithmGraphs.hil_boundary_status(boundary).command_response_required
+                    @test_throws PipeWireHILError exchange_frame!(prepared)
+                    @test_throws PipeWireHILError reset_pipewire_hil!(prepared)
+                    @test callback.received[] == 1
                 else
                     outcome == :duplicate && (callback.duplicate_first[] = true)
                     observed = try

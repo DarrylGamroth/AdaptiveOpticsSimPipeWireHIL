@@ -48,6 +48,32 @@
     @test_throws ArgumentError PipeWireFrameCommandTiming(UInt64(1), 100, 99)
 end
 
+function _completed_timing_allocations(states, sequence)
+    return @allocated AdaptiveOpticsSimPipeWireHIL._frame_command_timing(states, sequence)
+end
+
+@testset "complete timing for the exchanged sequence" begin
+    HIL = AdaptiveOpticsSimPipeWireHIL
+    @test hasmethod(frame_command_timing, Tuple{PreparedPipeWireHIL,UInt64})
+    new_state() = HIL.ExchangeState(zeros(Float32, 2), zeros(Float32, 2), UInt64(1))
+    states = (a=new_state(), b=new_state(), c=new_state(), d=new_state(), e=new_state())
+    sequence = UInt64(7)
+    for (i, state) in enumerate(states)
+        HIL._record_frame_publication!(state, sequence, 100)
+        @test_throws PipeWireHILError HIL._frame_command_timing(states, sequence)
+        HIL._complete_frame_command_timing!(state, sequence, 100 + i)
+    end
+    expected = HIL._frame_command_timing(states)
+    @test (@inferred HIL._frame_command_timing(states, sequence)) == expected
+    @test _completed_timing_allocations(states, sequence) == 0
+    @test (@inferred HIL._frame_command_timing(states.a, sequence)) == expected.a
+    HIL._record_frame_publication!(states.b, sequence + 1, 130)
+    HIL._complete_frame_command_timing!(states.b, sequence + 1, 140)
+    @test_throws PipeWireHILError HIL._frame_command_timing(states, sequence)
+    @test_throws PipeWireHILError HIL._frame_command_timing(states, sequence + 1)
+    @test HIL._frame_command_timing(states).b.sequence == sequence + 1
+end
+
 function _test_complete_exchange_timing!(timing)
     HIL = AdaptiveOpticsSimPipeWireHIL
     HIL._begin_exchange_timing!(timing)
@@ -124,4 +150,14 @@ PipeWireAO.data_pointer(plane::CameraLoanPlane) = plane.address
         @test_throws PipeWireHILError HIL._camera_loan_destination(
             state, CameraLoanPlane(address + 1, 12, writable))
     end
+end
+
+@testset "command gaps do not satisfy a receipt" begin
+    present = AdaptiveOpticsSimPipeWireHIL._command_present
+    @test present(UInt32(0), Int32(0))
+    @test present(SPA.META_HEADER_FLAG_DISCONT, Int32(0))
+    @test !present(SPA.META_HEADER_FLAG_GAP, Int32(0))
+    @test !present(UInt32(0), SPA.CHUNK_FLAG_EMPTY)
+    @test_throws PipeWireHILError present(SPA.META_HEADER_FLAG_CORRUPTED, SPA.CHUNK_FLAG_EMPTY)
+    @test_throws PipeWireHILError present(SPA.META_HEADER_FLAG_GAP, SPA.CHUNK_FLAG_CORRUPTED)
 end
