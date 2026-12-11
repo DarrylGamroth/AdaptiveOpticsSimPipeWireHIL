@@ -55,7 +55,7 @@ function _prepare_acquisition_source(source, boundary, configuration)
     return source
 end
 
-function _stage_exposure_record!(state, source, sequence::UInt64)
+function _validated_exposure_record(state, source, sequence::UInt64)
     record = acquisition_record(source, sequence)::PipeWireExposureRecord
     record.sequence == sequence || throw(PipeWireHILError(
         "wfs_frame.acquisition", "observed exposure sequence does not match the completed frame",
@@ -63,6 +63,10 @@ function _stage_exposure_record!(state, source, sequence::UInt64)
     record.duration_nanoseconds == state.exposure_duration_ns || throw(PipeWireHILError(
         "wfs_frame.acquisition", "observed exposure duration differs from the negotiated configuration",
     ))
-    state.exposure_record = record
+    return record
+end
+
+function _stage_exposure_record!(state, source, sequence::UInt64)
+    state.exposure_record = _validated_exposure_record(state, source, sequence)
     return nothing
 end

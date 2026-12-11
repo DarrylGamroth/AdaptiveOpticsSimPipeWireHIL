@@ -227,9 +227,22 @@ function _test_live_multi_command(core_name)
     return nothing
 end
 
+function _discard_test_hil_command!(boundary, sequence)
+    @static if isdefined(AlgorithmGraphs, :discard_hil_command!)
+        return AlgorithmGraphs.discard_hil_command!(boundary, sequence)
+    else
+        # Older AOS versions lack the discard API. The fixture owns its
+        # response obligation and retains its current command untouched.
+        @assert boundary.state.frame_sequence == sequence
+        @assert boundary.state.command_response_required
+        boundary.state.command_response_required = false
+        return sequence
+    end
+end
+
 function _test_live_partial_command_set(core_name)
     adapter = AdaptiveOpticsSimPipeWireHIL
-    for outcome in (:delayed, :expired, :missing, :duplicate)
+    for outcome in (:delayed, :expired, :retired, :missing, :duplicate)
         @testset "native partial command set: $outcome" begin
             boundary = multi_command_boundary()
             initial = map(copy,boundary.command_input)
@@ -242,9 +255,10 @@ function _test_live_partial_command_set(core_name)
                 native = _prepare_live_multi_producer(prepared,callback)
                 start!(prepared)
                 timing = PipeWireExchangeTiming()
-                if outcome == :expired
+                if outcome in (:expired, :retired)
                     @test isnothing(exchange_frame!(prepared; timing, command_deadline_ns=UInt64(0)))
                     @test !prepared.command_expired && iszero(callback.received[])
+                    @test_throws PipeWireHILError retire_expired_frame!(prepared, UInt64(1))
                     deadline = time_ns() + UInt64(500_000_000)
                     waiting = @async exchange_frame!(prepared; timing, command_deadline_ns=deadline)
                 else
@@ -278,28 +292,65 @@ function _test_live_partial_command_set(core_name)
                     @test boundary.command_input == (woofer=Float32[22,24],
                         tweeter=Float32[63,66,69],tiptilt=Float32[124])
                     @test all(state -> state.command_ready[] == 0,values(prepared.state))
-                elseif outcome == :expired
+                elseif outcome in (:expired, :retired)
                     @test isnothing(fetch(waiting))
                     @test time_ns() >= deadline && prepared.command_expired
                     @test iszero(timing.sequence) && iszero(timing.adoption_started_ns)
-                    # Deliver the outstanding reply in a later native cycle,
-                    # without publishing a second exposure or adopting it.
-                    callback.release_last[] = true
-                    _wait_for_hil_condition() do
-                        prepared.state.tiptilt.command_ready[] == 1 && return true
-                        with_thread_loop_lock(prepared.loop) do _
-                            adapter._issue_driver_cycle!(prepared.driver_cycle) do
-                                trigger_process!(prepared.frame_stream)
+                    if outcome == :expired
+                        # Deliver the outstanding reply without retiring. The
+                        # complete late set still cannot reopen this exchange.
+                        callback.release_last[] = true
+                        _wait_for_hil_condition() do
+                            prepared.state.tiptilt.command_ready[] == 1 && return true
+                            with_thread_loop_lock(prepared.loop) do _
+                                adapter._issue_driver_cycle!(prepared.driver_cycle) do
+                                    trigger_process!(prepared.frame_stream)
+                                end
                             end
+                            return false
                         end
-                        return false
+                        @test all(state -> state.command_ready[] == 1, values(prepared.state))
                     end
-                    @test all(state -> state.command_ready[] == 1, values(prepared.state))
                     @test boundary.command_input == initial
                     @test AlgorithmGraphs.hil_boundary_status(boundary).command_response_required
                     @test_throws PipeWireHILError exchange_frame!(prepared)
                     @test_throws PipeWireHILError reset_pipewire_hil!(prepared)
                     @test callback.received[] == 1
+                    if outcome == :retired
+                        @test_throws PipeWireHILError retire_expired_frame!(prepared, UInt64(2))
+                        @test_throws PipeWireHILError retire_expired_frame!(prepared, UInt64(1))
+                        @test _discard_test_hil_command!(boundary, UInt64(1)) == 1
+                        @test retire_expired_frame!(prepared, UInt64(1)) === prepared
+                        @test !prepared.driver_cycle.pending
+                        @test boundary.command_input == initial
+                        @test iszero(hil_boundary_status(boundary).active_command_sequence)
+                        @test all(isnothing, values(frame_command_timing(prepared)))
+                        @test all(port -> iszero(port.command_ready[]), values(prepared.state))
+
+                        # Re-send the retired woofer command and deliver the
+                        # missing tip/tilt command before the next exposure.
+                        callback.duplicate_first[] = true
+                        callback.release_last[] = true
+                        _wait_for_hil_condition() do
+                            callback.queued[1][] == 2 && callback.queued[3][] == 1 && return true
+                            with_thread_loop_lock(prepared.loop) do _
+                                adapter._issue_driver_cycle!(prepared.driver_cycle) do
+                                    trigger_process!(prepared.frame_stream)
+                                end
+                            end
+                            return false
+                        end
+                        adapter._await_driver_cycle!(prepared, adapter.SimRunner.current_strategy())
+                        @test all(stream -> stream.callbacks.on_process.buffer.handle == C_NULL,
+                            values(prepared.command_stream))
+                        @test all(port -> iszero(port.command_ready[]), values(prepared.state))
+                        @test exchange_frame!(prepared; timing) == 2
+                        @test timing.sequence == 2
+                        @test hil_frame_buffer(boundary) == Float32[20, 60, 30]
+                        @test boundary.command_input == (woofer=Float32[22, 24],
+                            tweeter=Float32[63, 66, 69], tiptilt=Float32[124])
+                        @test all(record -> record.sequence == 2, values(frame_command_timing(prepared, UInt64(2))))
+                    end
                 else
                     outcome == :duplicate && (callback.duplicate_first[] = true)
                     observed = try

@@ -28,6 +28,7 @@ struct LiveUInt16CommandProducer
     values::Vector{UInt16}
     received::Threads.Atomic{UInt64}
     metadata::MetadataSnapshot
+    reply::Threads.Atomic{Bool}
 end
 function (producer::LiveUInt16CommandProducer)(filter::Filter, position)
     dequeue_buffer!(producer.input, filter.ports[1]) || return nothing
@@ -35,6 +36,8 @@ function (producer::LiveUInt16CommandProducer)(filter::Filter, position)
         header = something(buffer_header(producer.input))
         _retain_test_metadata!(producer.metadata,producer.input)
         copyto!(producer.values, reinterpret(UInt16, bytes(buffer_data(producer.input))))
+        producer.received[] = header.sequence
+        producer.reply[] || return nothing
         dequeue_buffer!(producer.output, filter.ports[2]) || error("fixture has no command buffer")
         try
             data = buffer_data(producer.output)
@@ -47,7 +50,6 @@ function (producer::LiveUInt16CommandProducer)(filter::Filter, position)
         finally
             queue_buffer!(producer.output, filter.ports[2])
         end
-        producer.received[] = header.sequence
     finally
         queue_buffer!(producer.input, filter.ports[1])
     end
@@ -95,7 +97,7 @@ function _test_live_uint16_frame(core_name)
         ) : nothing
         prepared = prepare_pipewire_hil(plant, configuration)
         callback = LiveUInt16CommandProducer(FilterBuffer(), FilterBuffer(), zeros(UInt16, 6),
-            Threads.Atomic{UInt64}(0), MetadataSnapshot())
+            Threads.Atomic{UInt64}(0), MetadataSnapshot(), Threads.Atomic{Bool}(true))
         producer = registry = nothing
         links = ()
         try
@@ -141,6 +143,31 @@ function _test_live_uint16_frame(core_name)
                 @test hil_command_buffer(boundary) == Float32[11, 12]
                 @test prepared.state.command_ready[] == 0
                 @test !prepared.driver_cycle.pending
+            end
+
+            timing = frame_command_timing(prepared, UInt64(2))
+            held = copy(boundary.command_input)
+            callback.reply[] = false
+            deadline = time_ns() + UInt64(500_000_000)
+            @test isnothing(exchange_frame!(prepared, driver; command_deadline_ns=deadline))
+            @test callback.received[] == 3
+            @test _discard_test_hil_command!(boundary, UInt64(3)) == 3
+            @test retire_expired_frame!(prepared, UInt64(3)) === prepared
+            @test frame_command_timing(prepared) == timing
+            @test_throws PipeWireHILError frame_command_timing(prepared, UInt64(3))
+            @test boundary.command_input == held
+            @test hil_boundary_status(boundary).active_command_sequence == 2
+            @test !prepared.driver_cycle.pending
+            callback.reply[] = true
+            if driver === nothing
+                @test reset_pipewire_hil!(prepared) === prepared
+                @test frame_acquisition_generation(prepared) == 2
+                @test isnothing(frame_command_timing(prepared))
+                @test exchange_frame!(prepared) == 1
+            else
+                @test AlgorithmGraphs.model_time_sequence(driver) == 3
+                @test exchange_frame!(prepared, driver) == 4
+                @test AlgorithmGraphs.model_time_sequence(driver) == 4
             end
         finally
             with_thread_loop_lock(prepared.loop) do _

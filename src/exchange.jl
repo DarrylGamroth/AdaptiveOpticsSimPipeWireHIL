@@ -1,5 +1,6 @@
 const _NO_SEQUENCE = UInt64(0)
 const _INVALID_NODE_ID = typemax(UInt32)
+const _RETIRED_FRAME_LIMIT = 64
 # PipeWire's standard dummy driver has priority 200000. The lockstep HIL
 # source must own this development graph's explicitly triggered frame cadence.
 const _HIL_DRIVER_PRIORITY = "210000"
@@ -162,6 +163,27 @@ end
     return nothing
 end
 
+mutable struct RetiredFrames
+    const records::Vector{PipeWireExposureRecord}
+    count::Int
+end
+
+RetiredFrames() = RetiredFrames(Vector{PipeWireExposureRecord}(undef, _RETIRED_FRAME_LIMIT), 0)
+
+function _last_retired_sequence(history::RetiredFrames)
+    return history.count == 0 ? _NO_SEQUENCE : history.records[history.count].sequence
+end
+
+function _remember_retired_frame!(history::RetiredFrames, record::PipeWireExposureRecord)
+    if history.count == length(history.records)
+        copyto!(history.records, 1, history.records, 2, history.count - 1)
+    else
+        history.count += 1
+    end
+    history.records[history.count] = record
+    return nothing
+end
+
 mutable struct ExchangeState{Frame<:Union{Array{Float32},Array{UInt16}},Command<:Array{Float32},Element<:Union{Float32,UInt16}}
     frame::Frame
     frame_transport::Vector{Element}
@@ -179,6 +201,8 @@ mutable struct ExchangeState{Frame<:Union{Array{Float32},Array{UInt16}},Command<
     timing_completed_sequence::Atomic{UInt64}
     timing_completed_source_published_nanoseconds::Atomic{UInt64}
     timing_completed_command_received_nanoseconds::Atomic{UInt64}
+    previous_command_timing::Union{Nothing,PipeWireFrameCommandTiming}
+    retired_frames::RetiredFrames
     acquisition_domain::AcquisitionDomain
     acquisition_generation::UInt64
     exposure_duration_ns::UInt64
@@ -205,6 +229,7 @@ function ExchangeState(
     frame_encoding::Symbol=:float32,
     command_scale::Float32=1.0f0;
     frame_transport=nothing,
+    retired_frames::RetiredFrames=RetiredFrames(),
     reference_clock::MetadataClock=METADATA_CLOCK_REALTIME,
 ) where {Frame<:Union{Array{Float32},Array{UInt16}},Command<:Array{Float32}}
     element = if frame_encoding === :float32
@@ -238,6 +263,8 @@ function ExchangeState(
         Atomic{UInt64}(_NO_SEQUENCE),
         Atomic{UInt64}(_NO_SEQUENCE),
         Atomic{UInt64}(_NO_SEQUENCE),
+        nothing,
+        retired_frames,
         domain,
         UInt64(1),
         exposure_duration_ns,
@@ -284,7 +311,7 @@ function _prepare_exchange_state(frame, commands::NamedTuple{Keys}, configuratio
     states = NamedTuple{Keys}(map(Keys) do key
         key === first(Keys) ? source : ExchangeState(frame, commands[key], configuration.exposure_duration_ns,
             configuration.frame_encoding, configuration.command_scale[key];
-            frame_transport=source.frame_transport)
+            frame_transport=source.frame_transport, retired_frames=source.retired_frames)
     end)
     for state in values(states)
         state.frame_ready = source.frame_ready
@@ -486,6 +513,7 @@ function _validate_command_acquisition(
     state::ExchangeState,
     metadata::Union{Nothing,MetadataRecords},
     sequence::UInt64,
+    record::PipeWireExposureRecord=state.exposure_record,
 )
     metadata !== nothing && metadata_records_valid(metadata) || throw(PipeWireHILError(
             "correction_command.acquisition",
@@ -498,7 +526,6 @@ function _validate_command_acquisition(
             "correction_command.acquisition",
             "received command acquisition identity does not match the outstanding frame",
         ))
-    record = state.exposure_record
     record.sequence == sequence &&
         _exposure_duration(metadata) == record.duration_nanoseconds &&
         something(trigger_classification(metadata),ACQUISITION_TRIGGER_ABSENT) == record.trigger_state &&
@@ -515,7 +542,7 @@ function _validate_command_storage(state::ExchangeState)
     return nothing
 end
 
-function _copy_command!(state::ExchangeState, values::AbstractVector{Float32})
+function _validate_command_values(state::ExchangeState, values::AbstractVector{Float32})
     _validate_command_storage(state)
     length(values) == length(state.command) || throw(PipeWireHILError(
         "correction_command",
@@ -533,6 +560,11 @@ function _copy_command!(state::ExchangeState, values::AbstractVector{Float32})
             "scaled command exceeds the finite Float32 range",
         ))
     end
+    return nothing
+end
+
+function _copy_command!(state::ExchangeState, values::AbstractVector{Float32})
+    _validate_command_values(state, values)
     if ndims(state.command) == 1
         for index in eachindex(state.command, values)
             state.command[index] = values[index] * state.command_scale
@@ -568,6 +600,17 @@ function _command_values(state::ExchangeState, data, chunk=chunk_info(data))
     return reinterpret(Float32, bytes(data))
 end
 
+function _retired_frame(history::RetiredFrames, sequence::UInt64)
+    # Current replies bypass the bounded history, even after recovery.
+    sequence > _last_retired_sequence(history) && return nothing
+    for index in history.count:-1:1
+        record = history.records[index]
+        record.sequence == sequence && return record
+        record.sequence < sequence && break
+    end
+    return nothing
+end
+
 function _receive_command!(
     state::ExchangeState,
     values::AbstractVector{Float32},
@@ -575,10 +618,17 @@ function _receive_command!(
     command_received_nanoseconds::Int64,
     acquisition::Union{Nothing,MetadataRecords}=nothing,
 )
+    retired = _retired_frame(state.retired_frames, sequence)
+    if retired !== nothing
+        _validate_command_acquisition(state, acquisition, sequence, retired)
+        _validate_command_values(state, values)
+        return nothing
+    end
     _validate_command_sequence(state, sequence)
     _validate_command_acquisition(state, acquisition, sequence)
     _validate_frame_command_timing(state, sequence, command_received_nanoseconds)
     _copy_command!(state, values)
+    state.previous_command_timing = _frame_command_timing(state)
     _complete_frame_command_timing!(state, sequence, command_received_nanoseconds)
     state.command_ready[] = sequence
     return nothing
@@ -672,6 +722,7 @@ end
 Return the latest completed source-publication-to-command-receipt observation,
 or `nothing` until a same-sequence command has been received. A named command
 set returns a named tuple with one observation or `nothing` per port.
+Retiring an expired frame restores the timing observations from before that frame.
 
 After `sequence = exchange_frame!(prepared)`, pass that sequence to require
 a complete observation from every port. This form throws `PipeWireHILError`
@@ -1229,7 +1280,7 @@ function _wait_for_exchange_poll!(idle_strategy)
     return nothing
 end
 
-function _await_driver_cycle!(prepared::PreparedPipeWireHIL, idle_strategy, deadline_ns=nothing)
+function _await_driver_cycle!(prepared::PreparedPipeWireHIL, idle_strategy; deadline_ns=nothing)
     return _await_driver_cycle!(prepared.driver_cycle, prepared.configuration.timeout_ns,
                                idle_strategy, deadline_ns) do
         _with_loop_access(prepared) do
@@ -1285,8 +1336,9 @@ An optional absolute `command_deadline_ns::UInt64` in the local `time_ns()` cloc
 bounds waiting for the command set after frame publication and gates entry to
 adoption. It cannot interrupt frame production, native calls or adoption itself.
 An expired deadline returns `nothing` without adopting. If the frame has already
-been submitted, the response remains outstanding. Close and recreate the
-endpoints before continuing. No late response may satisfy a later exchange.
+been submitted, the response remains outstanding. The owner can close the
+endpoints or use [`retire_expired_frame!`](@ref) after abandoning the response
+in its boundary.
 The default retains the development timeout and its exception behavior.
 """
 function exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver=nothing;
@@ -1303,7 +1355,7 @@ function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timi
     prepared.closed && throw(PipeWireHILError("lifecycle", "HIL endpoints are closed"))
     prepared.started || throw(PipeWireHILError("lifecycle", "HIL endpoints are not started"))
     prepared.command_expired && throw(PipeWireHILError("lifecycle",
-        "a command expired with a frame outstanding; close and recreate the endpoints"))
+        "a command expired with a frame outstanding; retire the expired frame or close the endpoints"))
     _require_model_time_driver(prepared.frame_loan, model_time_driver)
     _command_expired(deadline_ns) && return nothing
     _wait_for_frame_driver(prepared, idle_strategy)
@@ -1321,7 +1373,7 @@ function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timi
     sequence = _step_and_publish_frame!(prepared, model_time_driver, timing, prepared.frame_loan, idle_strategy)
     received = _wait_for_commands(prepared, sequence, idle_strategy, deadline_ns)
     if received !== nothing
-        _await_driver_cycle!(prepared, idle_strategy, deadline_ns)
+        _await_driver_cycle!(prepared, idle_strategy; deadline_ns)
     end
     # Readiness can already be complete when the owner starts waiting. Check
     # stored native callback failures even when no polling iteration was needed.
@@ -1331,7 +1383,7 @@ function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timi
     end
     if received === nothing || _command_expired(deadline_ns)
         # No rollback of a published frame. Preserve all outstanding receipts
-        # and cycle ownership until teardown, including a late final callback.
+        # and cycle ownership until teardown or explicit retirement.
         prepared.command_expired = true
         return nothing
     end
@@ -1340,6 +1392,79 @@ function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timi
         prepared.applied_command_source, sequence)
     _complete_exchange_timing!(timing, state.acquisition_generation, sequence)
     return sequence
+end
+
+"""
+    retire_expired_frame!(prepared, sequence::UInt64; idle_strategy) -> prepared
+
+Retire exactly the published lockstep frame whose command deadline expired.
+The serialized owner must first abandon the matching response in its boundary
+while retaining the previous active command set. The boundary must expose
+`hil_boundary_status` with that frame sequence, an earlier active command
+sequence, and no pending response.
+
+Allow the outstanding native cycle to finish, check both endpoint directions,
+and discard every receipt and timing observation for the expired frame. The
+owner can then exchange a later frame on the same endpoints. Replies matching
+one of the latest 64 retired exposures in the current acquisition generation
+are validated and recycled. Reset clears that history. Replies to previously
+adopted frames and replies older than the retained history remain errors.
+"""
+function retire_expired_frame!(prepared::PreparedPipeWireHIL, sequence::UInt64;
+        idle_strategy=SimRunner.current_strategy())
+    prepared.closed && throw(PipeWireHILError("lifecycle", "HIL endpoints are closed"))
+    prepared.started || throw(PipeWireHILError("lifecycle", "HIL endpoints are not started"))
+    prepared.command_expired || throw(PipeWireHILError("lifecycle", "there is no expired lockstep command"))
+    source = _frame_state(prepared.state)
+    _validate_frame_retirement(source, sequence)
+    applicable(AlgorithmGraphs.hil_boundary_status, prepared.boundary) || throw(PipeWireHILError(
+        "lifecycle", "retirement requires the boundary to report its command response status"))
+    status = AlgorithmGraphs.hil_boundary_status(prepared.boundary)
+    status.frame_sequence == sequence && status.active_command_sequence < sequence &&
+        !status.command_response_required && !(hasproperty(status, :failed) && status.failed) ||
+        throw(PipeWireHILError("lifecycle", "the boundary has not abandoned the matching command response"))
+    _await_driver_cycle!(prepared, idle_strategy)
+    _with_loop_access(prepared) do
+        frame_state = stream_state(prepared.frame_stream)
+        command_states = _command_stream_states(prepared.command_stream)
+        streaming = PipeWireAO.LibPipeWire.PW_STREAM_STATE_STREAMING
+        frame_state == streaming && all(==(streaming), command_states) && is_driving(prepared.frame_stream) ||
+            throw(PipeWireHILError("lifecycle", "the frame driver and command streams must remain streaming"))
+        _retire_frame!(prepared.state, sequence)
+        prepared.command_expired = false
+    end
+    return prepared
+end
+
+function _validate_frame_retirement(state::ExchangeState, sequence::UInt64)
+    sequence > _last_retired_sequence(state.retired_frames) &&
+        sequence == state.frame_ready[] == state.frame_published[] ==
+        state.timing_source_sequence[] == state.exposure_record.sequence || throw(PipeWireHILError(
+            "wfs_frame.sequence", "retirement requires the matching published frame"))
+    return nothing
+end
+
+function _retire_frame!(states, sequence::UInt64)
+    frame = _frame_state(states)
+    _validate_frame_retirement(frame, sequence)
+    ports = _command_states(states)
+    all(port -> port.command_ready[] in (_NO_SEQUENCE, sequence), ports) ||
+        throw(PipeWireHILError("correction_command.sequence", "a receipt does not match the retired frame"))
+    _remember_retired_frame!(frame.retired_frames, frame.exposure_record)
+    for port in ports
+        port.command_ready[] = _NO_SEQUENCE
+        if port.timing_completed_sequence[] == sequence
+            previous = port.previous_command_timing
+            port.timing_completed_sequence[] = _NO_SEQUENCE
+            port.timing_completed_source_published_nanoseconds[] =
+                previous === nothing ? _NO_SEQUENCE : UInt64(previous.source_published_nanoseconds)
+            port.timing_completed_command_received_nanoseconds[] =
+                previous === nothing ? _NO_SEQUENCE : UInt64(previous.command_received_nanoseconds)
+            port.timing_completed_sequence[] = previous === nothing ? _NO_SEQUENCE : previous.sequence
+            port.previous_command_timing = nothing
+        end
+    end
+    return nothing
 end
 
 function _step_and_publish_frame!(prepared, model_time_driver, timing, ::Nothing, idle_strategy)
@@ -1351,12 +1476,14 @@ function _step_and_publish_frame!(prepared, model_time_driver, timing, ::Nothing
         AlgorithmGraphs.step_hil_frame_at!(prepared.boundary, model_time_driver).sequence
     end
     _exchange_timestamp!(timing, Val(:step_finished_ns))
-    _stage_exposure_record!(state, prepared.acquisition_source, sequence)
+    _require_new_frame_sequence(state, sequence)
+    exposure = _validated_exposure_record(state, prepared.acquisition_source, sequence)
     _stage_frame_transport!(state)
-    _stage_command_context!(prepared.state)
-    _exchange_timestamp!(timing, Val(:staged_ns))
-    state.frame_ready[] = sequence
     _with_loop_access(prepared) do
+        state.exposure_record = exposure
+        _stage_command_context!(prepared.state)
+        _exchange_timestamp!(timing, Val(:staged_ns))
+        state.frame_ready[] = sequence
         _issue_driver_cycle!(prepared.driver_cycle) do
             trigger_process!(prepared.frame_stream)
         end
@@ -1373,6 +1500,12 @@ function _step_and_publish_frame!(prepared, model_time_driver, timing, ::Nothing
         drive=true,
     )
     return sequence
+end
+
+function _require_new_frame_sequence(state::ExchangeState, sequence::UInt64)
+    sequence > state.frame_published[] || throw(PipeWireHILError(
+        "wfs_frame.sequence", "frame sequence must advance the previous publication"))
+    return nothing
 end
 
 function _camera_loan_destination(state::ExchangeState, data)
@@ -1438,6 +1571,7 @@ function _step_into_camera_loan!(prepared, model_time_driver, timing, loan::Stre
         sample = AlgorithmGraphs.step_hil_frame_at!(prepared.boundary, model_time_driver, destination)
         _exchange_timestamp!(timing, Val(:step_finished_ns))
         sequence = sample.sequence
+        _require_new_frame_sequence(state, sequence)
         _stage_exposure_record!(state, prepared.acquisition_source, sequence)
         _stage_command_context!(prepared.state)
         set_chunk!(data; size=state.frame_bytes, stride=state.frame_chunk_stride)
@@ -1459,7 +1593,10 @@ function _step_into_camera_loan!(prepared, model_time_driver, timing, loan::Stre
 end
 
 function _require_quiescent_exchange(state::ExchangeState)
-    state.frame_ready[] == state.frame_published[] == state.timing_completed_sequence[] &&
+    sequence = state.frame_published[]
+    state.frame_ready[] == sequence &&
+        (sequence == state.timing_completed_sequence[] ||
+            (sequence != _NO_SEQUENCE && sequence == _last_retired_sequence(state.retired_frames))) &&
         state.command_ready[] == _NO_SEQUENCE || throw(PipeWireHILError(
             "lifecycle",
             "cannot reset while a frame or command exchange is pending",
@@ -1488,6 +1625,8 @@ function _clear_exchange_state!(state::ExchangeState)
     state.timing_completed_sequence[] = _NO_SEQUENCE
     state.timing_completed_source_published_nanoseconds[] = _NO_SEQUENCE
     state.timing_completed_command_received_nanoseconds[] = _NO_SEQUENCE
+    state.previous_command_timing = nothing
+    state.retired_frames.count = 0
     fill!(state.frame_transport, zero(eltype(state.frame_transport)))
     return nothing
 end

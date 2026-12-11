@@ -187,6 +187,126 @@ end
     @test state.command == retained
 end
 
+@testset "retirement discards partial receipts and accepts only identified late replies" begin
+    adapter = AdaptiveOpticsSimPipeWireHIL
+    (; boundary, states, sequence) = outstanding_multi_command()
+    source = adapter._frame_state(states)
+    function publish(sequence, pts; trigger=ACQUISITION_TRIGGER_ABSENT)
+        source.frame_ready[] = source.frame_published[] = sequence
+        source.exposure_record = PipeWireExposureRecord(sequence, source.exposure_duration_ns, trigger)
+        adapter._stage_command_context!(states)
+        adapter._record_frame_publication!(source, sequence, pts)
+    end
+    function received(state, sequence, value, pts; trigger=ACQUISITION_TRIGGER_ABSENT, kwargs...)
+        values = fill(Float32(value), length(state.command))
+        fixture = command_acquisition_fixture(state; sequence,
+            duration=state.exposure_duration_ns, trigger, kwargs...)
+        GC.@preserve fixture adapter._receive_command!(
+            state, values, sequence, pts, metadata_records(fixture.buffer))
+    end
+
+    for state in values(states)
+        received(state, sequence, 1, 110)
+    end
+    adapter._adopt_received_command!(adopt_hil_command!, boundary, states, nothing, sequence)
+    held = map(copy, boundary.command_input)
+    timing = adapter._frame_command_timing(states, sequence)
+
+    expired = step_hil_frame!(boundary)
+    publish(expired, 200; trigger=ACQUISITION_TRIGGER_HIGH)
+    received(states.woofer, expired, 2, 210; trigger=ACQUISITION_TRIGGER_HIGH)
+    @test_throws PipeWireHILError adapter._retire_frame!(states, expired + 1)
+    @test states.woofer.command_ready[] == expired
+    adapter._retire_frame!(states, expired)
+    @test all(state -> iszero(state.command_ready[]), values(states))
+    @test adapter._frame_command_timing(states, sequence) == timing
+    @test_throws PipeWireHILError adapter._frame_command_timing(states, expired)
+    @test boundary.command_input == held
+
+    next = expired + 1
+    publish(next, 300)
+    received(states.woofer, next, 3, 310)
+    staged = copy(states.woofer.command)
+    @test isnothing(received(states.woofer, expired, 8, 320; trigger=ACQUISITION_TRIGGER_HIGH))
+    @test isnothing(received(states.tiptilt, expired, 8, 320; trigger=ACQUISITION_TRIGGER_HIGH))
+    @test states.woofer.command == staged && states.woofer.command_ready[] == next
+    @test iszero(states.tiptilt.command_ready[])
+    @test_throws PipeWireHILError received(states.tiptilt, expired, 8, 320; trigger=ACQUISITION_TRIGGER_LOW)
+    @test_throws PipeWireHILError received(states.tiptilt, expired, NaN, 320; trigger=ACQUISITION_TRIGGER_HIGH)
+    @test_throws PipeWireHILError received(states.tiptilt, expired, 8, 320;
+        trigger=ACQUISITION_TRIGGER_HIGH, generation=UInt64(2))
+    @test_throws PipeWireHILError received(states.tiptilt, expired, 8, 320;
+        trigger=ACQUISITION_TRIGGER_HIGH, valid=false)
+    @test_throws PipeWireHILError received(states.tiptilt, sequence, 8, 320)
+    @test_throws PipeWireHILError received(states.tiptilt, next + 1, 8, 320)
+    @test_throws PipeWireHILError received(states.woofer, next, 8, 320)
+    @test_throws PipeWireHILError adapter._adopt_received_command!(
+        adopt_hil_command!, boundary, states, nothing, next)
+    @test boundary.command_input == held
+
+    adapter._retire_frame!(states, next)
+    @test isnothing(received(states.tiptilt, expired, 8, 330; trigger=ACQUISITION_TRIGGER_HIGH))
+    @test_throws PipeWireHILError adapter._require_new_frame_sequence(source, next)
+    last_expired = next + adapter._RETIRED_FRAME_LIMIT
+    for token in next + 1:last_expired
+        publish(token, Int64(400 + token))
+        adapter._retire_frame!(states, token)
+    end
+    @test source.retired_frames.count == adapter._RETIRED_FRAME_LIMIT
+    @test_throws PipeWireHILError received(states.tiptilt, next, 8, 500)
+    @test isnothing(received(states.tiptilt, last_expired, 8, 500))
+    adapter._reset_exchange_state!(states)
+    publish(expired, 400; trigger=ACQUISITION_TRIGGER_HIGH)
+    @test_throws PipeWireHILError received(states.tiptilt, expired, 8, 410;
+        trigger=ACQUISITION_TRIGGER_HIGH, generation=UInt64(1))
+    @test isnothing(received(states.tiptilt, expired, 9, 410; trigger=ACQUISITION_TRIGGER_HIGH))
+    @test states.tiptilt.command_ready[] == expired
+end
+
+function retire_test_frames!(states, sequences)
+    adapter = AdaptiveOpticsSimPipeWireHIL
+    source = adapter._frame_state(states)
+    for sequence in sequences
+        trigger = isodd(sequence) ? ACQUISITION_TRIGGER_HIGH : ACQUISITION_TRIGGER_LOW
+        source.exposure_record = PipeWireExposureRecord(sequence, source.exposure_duration_ns, trigger)
+        source.frame_ready[] = source.frame_published[] = sequence
+        adapter._record_frame_publication!(source, sequence, Int64(sequence))
+        adapter._retire_frame!(states, sequence)
+    end
+    return nothing
+end
+
+@testset "retirement history uses fixed storage across generations" begin
+    adapter = AdaptiveOpticsSimPipeWireHIL
+    (; states) = outstanding_multi_command()
+    source = adapter._frame_state(states)
+    history = source.retired_frames
+    records = history.records
+    capacity = UInt64(adapter._RETIRED_FRAME_LIMIT)
+    @test all(port -> port.retired_frames === history, values(states))
+
+    # Warm both paths using a separate history before measuring the first fill.
+    warm = outstanding_multi_command()
+    first_sequence = UInt64(101)
+    last_before_eviction = first_sequence + capacity - 1
+    retire_test_frames!(warm.states, first_sequence:last_before_eviction + 1)
+    @test (@allocated retire_test_frames!(states, first_sequence:last_before_eviction)) == 0
+    last_sequence = last_before_eviction + 1000
+    @test (@allocated retire_test_frames!(states, last_before_eviction + 1:last_sequence)) == 0
+    @test history.records === records
+    @test history.count == capacity
+    @test isnothing(adapter._retired_frame(history, last_sequence - capacity))
+    for sequence in last_sequence - capacity + 1:last_sequence
+        record = adapter._retired_frame(history, sequence)
+        @test record.sequence == sequence
+        @test record.trigger_state == (isodd(sequence) ? ACQUISITION_TRIGGER_HIGH : ACQUISITION_TRIGGER_LOW)
+    end
+    adapter._reset_exchange_state!(states)
+    @test history.count == 0 && history.records === records
+    @test isnothing(adapter._retired_frame(history, last_sequence))
+    @test (@allocated retire_test_frames!(states, UInt64(1):capacity)) == 0
+end
+
 @testset "coherent command set adoption and reordered callbacks" begin
     adapter = AdaptiveOpticsSimPipeWireHIL
     fixture = outstanding_multi_command()
