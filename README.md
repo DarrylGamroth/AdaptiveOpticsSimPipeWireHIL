@@ -54,6 +54,38 @@ needed, `pacing_period_ns` to limit the run and set its wall cadence.
 Optical startup prepares the model and buffers. The first
 live inputs produce the first camera exposures.
 
+### Continue a lockstep exchange after a missed command deadline
+
+A lockstep owner can give `exchange_frame!` an absolute `time_ns()` deadline.
+If it returns `nothing` after publishing a frame, the owner can discard the
+pending response in its scientific boundary and retire that frame in the
+transport. The next exchange uses the previous active command set.
+
+```julia
+using AdaptiveOpticsSim: AlgorithmGraphs
+using AdaptiveOpticsSimPipeWireHIL: exchange_frame!, retire_expired_frame!
+
+function exchange_with_hold!(discard_response!, prepared, boundary, deadline_ns::UInt64)
+    sequence = exchange_frame!(prepared; command_deadline_ns=deadline_ns)
+    if sequence === nothing
+        status = AlgorithmGraphs.hil_boundary_status(boundary)
+        if status.command_response_required
+            discard_response!(boundary, status.frame_sequence)
+            retire_expired_frame!(prepared, status.frame_sequence)
+        end
+    end
+    return sequence
+end
+```
+
+Use `AlgorithmGraphs.discard_hil_command!` for a prepared graph boundary if
+the installed AdaptiveOpticsSim version provides it. A custom boundary
+supplies its own operation to discard the response and retain the active
+command. The same owner serializes the exchange, discard, and retirement.
+If discard or retirement throws, close the endpoints. The transport can
+recycle valid late replies to the latest 64 retired exposures in that
+acquisition generation.
+
 ## Tests
 
 For offline qualification of a managed CPU optical configuration, run the

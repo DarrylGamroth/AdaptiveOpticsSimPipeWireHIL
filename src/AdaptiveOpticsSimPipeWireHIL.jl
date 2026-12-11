@@ -21,6 +21,7 @@ export PipeWireExposureRecord
 public validate_acquisition_source, acquisition_record
 public validate_hil_system, validate_wire_contract
 export PipeWireHILError, prepare_pipewire_hil, exchange_frame!
+export retire_expired_frame!
 export step_free_running!, free_running_status
 export reset_pipewire_hil!
 export with_frame_stream, frame_acquisition_generation
