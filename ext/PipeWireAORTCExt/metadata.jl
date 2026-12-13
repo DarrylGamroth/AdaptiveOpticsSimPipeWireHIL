@@ -1,14 +1,13 @@
 using AdaptiveOpticsSim.AlgorithmGraphs:
     MultiLayerAtmosphereOPDNodeConfig,
-    CMOSDetectorAcquisitionNodeConfig,
-    EMCCDDetectorAcquisitionNodeConfig
+    CMOSAcquisitionNodeConfig,
+    EMCCDAcquisitionNodeConfig
 using AdaptiveOpticsSimPipeWireHIL.ExternalPupil: execution_properties
 
 atmosphere_seed(config) = nothing
 atmosphere_seed(config::MultiLayerAtmosphereOPDNodeConfig) = config.rng_seed
 detector_seed(config) = nothing
-detector_seed(config::CMOSDetectorAcquisitionNodeConfig) = config.rng_seed
-detector_seed(config::EMCCDDetectorAcquisitionNodeConfig) = config.rng_seed
+detector_seed(config::Union{CMOSAcquisitionNodeConfig,EMCCDAcquisitionNodeConfig}) = config.rng_seed
 
 function single_seed(definition::AlgorithmGraphDefinition, select)
     seeds = filter(!isnothing, map(node -> select(node.config), definition.nodes))

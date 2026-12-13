@@ -8,11 +8,11 @@ using AdaptiveOpticsSim.AlgorithmGraphs
 using AdaptiveOpticsSim.AlgorithmGraphs:
     prepare_graph_output_snapshot,
     snapshot_values,
-    poll_graph_output_snapshot!,
+    poll_snapshot!,
     snapshot_metadata,
-    release_graph_output_snapshot!,
-    try_snapshot_graph_output!,
-    reset_graph_output_snapshot!
+    release_snapshot!,
+    try_snapshot!,
+    reset_snapshot!
 using AdaptiveOpticsSimPipeWireHIL
 using PipeWireAO
 using ThreadPinning
@@ -208,7 +208,7 @@ function submit!(
 )
     atomic_cas!(observation.busy, false, true) == false || return false
     for snapshot in snapshots(observation)
-        try_snapshot_graph_output!(snapshot; generation, pts, model_time_ns) ||
+        try_snapshot!(snapshot; generation, pts, model_time_ns) ||
             throw(ArgumentError("optical snapshot cohort was not free"))
     end
     return true
@@ -218,14 +218,14 @@ function poll!(observation::Observation)
     observation.busy[] || return false
     ready = true
     for snapshot in snapshots(observation)
-        ready &= poll_graph_output_snapshot!(snapshot)
+        ready &= poll_snapshot!(snapshot)
     end
     return ready
 end
 
 function release!(observation::Observation)
     for snapshot in snapshots(observation)
-        release_graph_output_snapshot!(snapshot)
+        release_snapshot!(snapshot)
     end
     observation.busy[] = false
     return nothing
@@ -547,7 +547,7 @@ end
 drain!(::Nothing) = nothing
 function drain!(observation::Observation)
     stop_worker!(observation)
-    finalize_snapshots!(reset_graph_output_snapshot!, observation)
+    finalize_snapshots!(reset_snapshot!, observation)
     observation.busy[] = false
     return nothing
 end

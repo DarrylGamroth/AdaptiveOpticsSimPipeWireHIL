@@ -25,7 +25,7 @@ function configuration(package, owner)
     version = get(document, "version", nothing)
     if version in (4, 6)
         return (; path, workload = :prepare_optical_startup)
-    elseif version == 3 && isdefined(InstrumentConfiguration, :SIMULATOR_PREPARATION) &&
+    elseif version == 3 &&
             isfile(joinpath(dirname(path), InstrumentConfiguration.SIMULATOR_PREPARATION))
         return (; path, workload = :prepare_lockstep_startup)
     end

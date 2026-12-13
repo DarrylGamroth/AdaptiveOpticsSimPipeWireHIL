@@ -75,7 +75,7 @@ function Simulation.managed_main(admitted::NamedTuple)
     validate_invocation(mode, options)
     load_backend(Val(options.backend))
     options.owner_check()
-    prepared = mode === Val(3) ? lockstep_receipt(config) : nothing
+    prepared = mode === Val(3) ? InstrumentConfiguration.read_simulator_preparation(config) : nothing
     load_proper(config, prepared)
     options.owner_check()
     if mode === Val(3)

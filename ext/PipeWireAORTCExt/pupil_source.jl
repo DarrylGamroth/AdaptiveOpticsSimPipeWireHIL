@@ -8,10 +8,10 @@ using AdaptiveOpticsSim, AdaptiveOpticsSimPipeWireHIL, PipeWireAO
 using AdaptiveOpticsSimPipeWireHIL: SimRunner
 using AdaptiveOpticsSim.AlgorithmGraphs
 using AdaptiveOpticsSim.AlgorithmGraphs:
-    poll_graph_output_snapshot!,
+    poll_snapshot!,
     snapshot_values,
-    release_graph_output_snapshot!,
-    reset_graph_output_snapshot!
+    release_snapshot!,
+    reset_snapshot!
 import PipeWireAORTC
 import Clocks
 const IC = PipeWireAORTC.InstrumentConfiguration
@@ -72,7 +72,7 @@ function warmup!(
         while true
             now_ns = Clocks.time_nanos(clock)::Int64
             # Readiness is an owned snapshot proof and precedes temporal refusal.
-            poll_graph_output_snapshot!(publisher.snapshot) && break
+            poll_snapshot!(publisher.snapshot) && break
             check()
             now_ns >= previous || error("pupil source warmup monotonic clock regressed")
             previous = now_ns
@@ -84,10 +84,10 @@ function warmup!(
                 publisher.packet, snapshot_values(publisher.snapshot), publisher.amplitude
             )
         finally
-            release_graph_output_snapshot!(publisher.snapshot)
+            release_snapshot!(publisher.snapshot)
         end
     finally
-        reset_graph_output_snapshot!(publisher.snapshot)
+        reset_snapshot!(publisher.snapshot)
         reset_science!(science)
     end
     return nothing

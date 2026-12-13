@@ -1,7 +1,8 @@
 module ManagedContractsTests
 
 using AdaptiveOpticsSimPipeWireHIL, Aqua, Test
-using AdaptiveOpticsSim.AlgorithmGraphs: graph_step_sequence, model_time_sequence
+using AdaptiveOpticsSim.AlgorithmGraphs: cmos_acquisition_node, emccd_acquisition_node,
+    graph_step_sequence, model_time_sequence
 import PipeWireAORTC
 import ThreadPinning
 
@@ -16,6 +17,20 @@ const Observation = Managed.OpticalObservation
     Aqua.test_piracies(Managed; treat_as_own=[
         simulation.managed_main, simulation.prepare_lockstep_startup, simulation.prepare_optical_startup,
     ])
+end
+
+@testset "managed acquisition seed and exposure" begin
+    parameters = (; rows=4, columns=4, wavelength_m=0.8e-6, exposure_duration_s=0.0005,
+        quantum_efficiency=0.5, rng_seed=17, photon_rate_schema="test.photon-rate.f32/1",
+        frame_schema="test.frame.f32/1")
+    for node in (
+        cmos_acquisition_node(:camera; parameters..., pixel_scale_arcsec=0.1),
+        emccd_acquisition_node(:camera; parameters..., normalized_pupil_sampling=0.25),
+    )
+        @test Managed.detector_seed(node.config) == 17
+        @test isnothing(Managed.validate_node_timing(node.config, (; exposure_ns=500_000)))
+        @test_throws ArgumentError Managed.validate_node_timing(node.config, (; exposure_ns=500_001))
+    end
 end
 
 @testset "managed invocation and worker placement" begin

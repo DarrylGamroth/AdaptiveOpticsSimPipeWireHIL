@@ -56,28 +56,26 @@ function (producer::LiveUInt16CommandProducer)(filter::Filter, position)
     return nothing
 end
 
-@static if isdefined(AlgorithmGraphs, :PreparedBorrowedFrameHILBoundary)
-    struct LiveBorrowedFrame{Boundary} <: AlgorithmGraphs.PreparedBorrowedFrameHILBoundary
-        boundary::Boundary
-    end
+struct LiveBorrowedFrame{Boundary} <: AlgorithmGraphs.AbstractPreparedBorrowedFrameHILBoundary
+    boundary::Boundary
+end
 
-    AlgorithmGraphs.hil_frame_buffer(plant::LiveBorrowedFrame) = hil_frame_buffer(plant.boundary)
-    AlgorithmGraphs.hil_command_buffer(plant::LiveBorrowedFrame) = hil_command_buffer(plant.boundary)
-    AlgorithmGraphs.hil_boundary_status(plant::LiveBorrowedFrame) =
-        AlgorithmGraphs.hil_boundary_status(plant.boundary)
-    AlgorithmGraphs.hil_frame_exposure_nanoseconds(::LiveBorrowedFrame) = UInt64(1_000_000)
-    AlgorithmGraphs.adopt_hil_command!(plant::LiveBorrowedFrame, sequence) =
-        adopt_hil_command!(plant.boundary, sequence)
+AlgorithmGraphs.hil_frame_buffer(plant::LiveBorrowedFrame) = hil_frame_buffer(plant.boundary)
+AlgorithmGraphs.hil_command_buffer(plant::LiveBorrowedFrame) = hil_command_buffer(plant.boundary)
+AlgorithmGraphs.hil_boundary_status(plant::LiveBorrowedFrame) =
+    AlgorithmGraphs.hil_boundary_status(plant.boundary)
+AlgorithmGraphs.hil_frame_exposure_nanoseconds(::LiveBorrowedFrame) = UInt64(1_000_000)
+AlgorithmGraphs.adopt_hil_command!(plant::LiveBorrowedFrame, sequence) =
+    adopt_hil_command!(plant.boundary, sequence)
 
-    function AlgorithmGraphs.step_hil_frame_at!(plant::LiveBorrowedFrame, driver, destination)
-        sample = AlgorithmGraphs.step_hil_frame_at!(plant.boundary, driver)
-        permutedims!(destination, hil_frame_buffer(plant), (2, 1))
-        return sample
-    end
+function AlgorithmGraphs.step_hil_frame_at!(plant::LiveBorrowedFrame, driver, destination)
+    sample = AlgorithmGraphs.step_hil_frame_at!(plant.boundary, driver)
+    permutedims!(destination, hil_frame_buffer(plant), (2, 1))
+    return sample
 end
 
 function _test_live_uint16_frame(core_name)
-    modes = isdefined(@__MODULE__, :LiveBorrowedFrame) ? (:staged, :borrowed) : (:staged,)
+    modes = (:staged, :borrowed)
     @testset "native UInt16 non-square frame exchange ($mode)" for mode in modes
         graph = prepare_algorithm_graph(algorithm_graph(
             (algorithm_node(:plant, LiveUInt16TestDeclaration, nothing),);
@@ -151,7 +149,7 @@ function _test_live_uint16_frame(core_name)
             deadline = time_ns() + UInt64(500_000_000)
             @test isnothing(exchange_frame!(prepared, driver; command_deadline_ns=deadline))
             @test callback.received[] == 3
-            @test _discard_test_hil_command!(boundary, UInt64(3)) == 3
+            @test AlgorithmGraphs.discard_hil_command!(boundary, UInt64(3)) == 3
             @test retire_expired_frame!(prepared, UInt64(3)) === prepared
             @test frame_command_timing(prepared) == timing
             @test_throws PipeWireHILError frame_command_timing(prepared, UInt64(3))

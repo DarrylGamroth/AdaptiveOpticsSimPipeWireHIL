@@ -227,19 +227,6 @@ function _test_live_multi_command(core_name)
     return nothing
 end
 
-function _discard_test_hil_command!(boundary, sequence)
-    @static if isdefined(AlgorithmGraphs, :discard_hil_command!)
-        return AlgorithmGraphs.discard_hil_command!(boundary, sequence)
-    else
-        # Older AOS versions lack the discard API. The fixture owns its
-        # response obligation and retains its current command untouched.
-        @assert boundary.state.frame_sequence == sequence
-        @assert boundary.state.command_response_required
-        boundary.state.command_response_required = false
-        return sequence
-    end
-end
-
 function _test_live_partial_command_set(core_name)
     adapter = AdaptiveOpticsSimPipeWireHIL
     for outcome in (:delayed, :expired, :retired, :missing, :duplicate)
@@ -319,7 +306,7 @@ function _test_live_partial_command_set(core_name)
                     if outcome == :retired
                         @test_throws PipeWireHILError retire_expired_frame!(prepared, UInt64(2))
                         @test_throws PipeWireHILError retire_expired_frame!(prepared, UInt64(1))
-                        @test _discard_test_hil_command!(boundary, UInt64(1)) == 1
+                        @test AlgorithmGraphs.discard_hil_command!(boundary, UInt64(1)) == 1
                         @test retire_expired_frame!(prepared, UInt64(1)) === prepared
                         @test !prepared.driver_cycle.pending
                         @test boundary.command_input == initial

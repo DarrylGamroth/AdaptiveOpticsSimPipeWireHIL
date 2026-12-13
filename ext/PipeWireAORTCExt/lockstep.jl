@@ -391,16 +391,11 @@ function prepare_lockstep_transport(config, science, wire, mailbox, observation,
     )
 end
 
-function lockstep_receipt(config)
-    isdefined(InstrumentConfiguration, :read_simulator_preparation) || return nothing
-    return InstrumentConfiguration.read_simulator_preparation(config)
-end
-
 function Simulation.prepare_lockstep_startup(path::AbstractString)
     config = Configuration.configuration(path)
     config.version == 3 && config.backend === :cpu ||
         throw(ArgumentError("lockstep precompilation requires a managed CPU configuration"))
-    prepared = lockstep_receipt(config)
+    prepared = InstrumentConfiguration.read_simulator_preparation(config)
     prepared === nothing && throw(ArgumentError("lockstep precompilation requires a sealed receipt"))
     load_proper(config, prepared)
     Base.invokelatest(precompile_lockstep_startup, config, prepared)

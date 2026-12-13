@@ -844,18 +844,15 @@ end
 
 _camera_buffer_loan(boundary, configuration) = nothing
 
-# Staged exchange also supports the released AOS boundary.
-@static if isdefined(AlgorithmGraphs, :PreparedBorrowedFrameHILBoundary)
-    function _camera_buffer_loan(boundary::AlgorithmGraphs.PreparedBorrowedFrameHILBoundary, configuration)
-        frame = hil_frame_buffer(boundary)
-        frame isa Matrix{UInt16} && configuration.frame_encoding === :uint16 ||
-            throw(PipeWireHILError("wfs_frame", "direct loans require a packed UInt16 matrix"))
-        AlgorithmGraphs.hil_frame_exposure_nanoseconds(boundary) == configuration.exposure_duration_ns ||
-            throw(PipeWireHILError("wfs_frame.acquisition", "the configured duration differs from the prepared camera exposure"))
-        ENDIAN_BOM == 0x04030201 ||
-            throw(PipeWireHILError("wfs_frame", "direct UInt16 loans require a little-endian host"))
-        return StreamBuffer()
-    end
+function _camera_buffer_loan(boundary::AlgorithmGraphs.AbstractPreparedBorrowedFrameHILBoundary, configuration)
+    frame = hil_frame_buffer(boundary)
+    frame isa Matrix{UInt16} && configuration.frame_encoding === :uint16 ||
+        throw(PipeWireHILError("wfs_frame", "direct loans require a packed UInt16 matrix"))
+    AlgorithmGraphs.hil_frame_exposure_nanoseconds(boundary) == configuration.exposure_duration_ns ||
+        throw(PipeWireHILError("wfs_frame.acquisition", "the configured duration differs from the prepared camera exposure"))
+    ENDIAN_BOM == 0x04030201 ||
+        throw(PipeWireHILError("wfs_frame", "direct UInt16 loans require a little-endian host"))
+    return StreamBuffer()
 end
 
 """

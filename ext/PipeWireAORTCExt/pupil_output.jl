@@ -7,11 +7,11 @@ using AdaptiveOpticsSim.AlgorithmGraphs
 using AdaptiveOpticsSim.AlgorithmGraphs:
     prepare_graph_output_snapshot,
     snapshot_values,
-    poll_graph_output_snapshot!,
+    poll_snapshot!,
     snapshot_metadata,
-    release_graph_output_snapshot!,
-    try_snapshot_graph_output!,
-    reset_graph_output_snapshot!
+    release_snapshot!,
+    try_snapshot!,
+    reset_snapshot!
 using AdaptiveOpticsSimPipeWireHIL
 using PipeWireAO
 import PipeWireAORTC.Common: JSON
@@ -184,7 +184,7 @@ sample!(::Nothing; kwargs...) = false
 function sample!(publisher::Publisher; generation::UInt64, model_ns::Int64)
     (publisher.failed[] || publisher.paused[]) && return false
     accepted = try
-        try_snapshot_graph_output!(
+        try_snapshot!(
             publisher.snapshot; generation, pts = model_ns, model_time_ns = model_ns
         )
     catch
@@ -233,7 +233,7 @@ function publish_status!(p, owner; failure = nothing)
 end
 
 function process_sample!(p, owner)
-    poll_graph_output_snapshot!(p.snapshot) || return false
+    poll_snapshot!(p.snapshot) || return false
     try
         metadata = snapshot_metadata(p.snapshot)
         metadata.generation == p.generation[] || return false
@@ -256,7 +256,7 @@ function process_sample!(p, owner)
             end
         end
     finally
-        release_graph_output_snapshot!(p.snapshot)
+        release_snapshot!(p.snapshot)
     end
     atomic_add!(p.completed, UInt64(1))
     return true
@@ -280,7 +280,7 @@ function worker!(p, remote, cpu; clock::Clocks.AbstractNanoClock = Clocks.System
                 previous = now_ns
                 request = p.drain_request[]
                 if p.drained[] != request
-                    reset_graph_output_snapshot!(p.snapshot)
+                    reset_snapshot!(p.snapshot)
                     p.drained[] = request
                 end
                 if p.flushed[] != p.generation[]
