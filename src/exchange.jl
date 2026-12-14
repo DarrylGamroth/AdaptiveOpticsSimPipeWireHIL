@@ -706,6 +706,14 @@ mutable struct PreparedPipeWireHIL{
     closed::Bool
 end
 
+"""
+    hil_boundary(prepared)
+
+Return the plant boundary supplied by the exchange owner. Access it only on
+that task, between completed exchanges. The transport retains its buffers.
+"""
+hil_boundary(prepared::PreparedPipeWireHIL) = prepared.boundary
+
 function _with_loop_access(f, prepared::PreparedPipeWireHIL)
     if isrunning(prepared.loop)
         return with_thread_loop_lock(prepared.loop) do _
@@ -793,6 +801,16 @@ const _ACQUISITION_METADATA = (
     MetadataRequirement(SPA.META_EXPOSURE_TIMING;required=true),
     MetadataRequirement(SPA.META_REFERENCE_TIMESTAMP;required=true),
 )
+"""
+    command_metadata(boundary, schema)
+
+Return a tuple of additional PipeWireAO metadata requirements for the named
+command schema. Extend this operation for an owned plant type. Preparation
+negotiates the requirements with the mandatory acquisition records before
+an inactive command port connects. The default adds no records.
+"""
+command_metadata(boundary, schema) = ()
+
 _exposure_duration(metadata) = begin
     timing = exposure_timing(metadata)
     timing === nothing || !timing.has_duration ? nothing : timing.duration_nanoseconds
@@ -1016,7 +1034,9 @@ function prepare_pipewire_hil(
                 configuration.frame_schema; buffers=source_buffers,
             )..., frame_params...),
         )
-        _connect_command_streams!(command_stream, state, configuration, sink_buffers, common_flags)
+        _connect_command_streams!(
+            command_stream, state, configuration, sink_buffers, common_flags; boundary
+        )
         start!(loop)
         _wait_for_node(
             prepared,
@@ -1085,20 +1105,29 @@ function _prepare_command_stream(core, state, name, receiver)
         rethrow()
     end
 end
-function _connect_command_streams!(stream::Stream, state, configuration, buffers, flags;metadata::Tuple=_ACQUISITION_METADATA)
-    connect!(stream, :input; flags, params=_stream_parameters(
-        _format(state.command, configuration.rate), configuration.command_schema;
-        buffers,metadata))
+function _connect_command_streams!(
+    stream::Stream, state, configuration, buffers, flags;
+    metadata::Tuple = _ACQUISITION_METADATA, boundary = nothing,
+)
+    schema = configuration.command_schema
+    records = (metadata..., command_metadata(boundary, schema)...)
+    params = _stream_parameters(
+        _format(state.command, configuration.rate), schema; buffers, metadata = records
+    )
+    connect!(stream, :input; flags, params)
     return nothing
 end
-function _connect_command_streams!(streams::NamedTuple, states, configuration, buffers, flags;metadata::Tuple=_ACQUISITION_METADATA)
+
+function _connect_command_streams!(
+    streams::NamedTuple, states, configuration, buffers, flags; kwargs...
+)
     for key in keys(streams)
-        connect!(streams[key], :input; flags, params=_stream_parameters(
-            _format(states[key].command, configuration.rate), configuration.command_schema[key];
-            buffers,metadata))
+        port = _command_port_configuration(configuration, key)
+        _connect_command_streams!(streams[key], states[key], port, buffers, flags; kwargs...)
     end
     return nothing
 end
+
 _command_stream_states(streams) = map(stream_state, _command_streams(streams))
 function _set_command_active!(streams, active)
     errors = Any[]

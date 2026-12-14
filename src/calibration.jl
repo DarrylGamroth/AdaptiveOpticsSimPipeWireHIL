@@ -728,10 +728,17 @@ function _reset_calibration_state!(state::CalibrationState)
     return nothing
 end
 
-"""Reset a quiescent calibration boundary/driver; preserve lifetime probe wire tokens."""
 _reset_calibration_boundary!(boundary, ::Nothing) = AlgorithmGraphs.reset_hil_boundary!(boundary)
 _reset_calibration_boundary!(boundary, driver) = AlgorithmGraphs.reset_hil_boundary!(boundary, driver)
 
+"""
+    reset_pipewire_calibration!(prepared, driver=nothing)
+
+Reset the quiescent calibration boundary and optional driver, advance the
+acquisition generation and return `prepared`. Probe wire tokens remain unique
+over the lifetime of the transport. Closed, busy or exhausted endpoints reject
+reset. A failure during reset marks the transport failed and propagates the error.
+"""
 function reset_pipewire_calibration!(prepared::PreparedPipeWireCalibration, driver=nothing)
     prepared.closed && throw(PipeWireHILError("calibration.lifecycle", "endpoints are closed"))
     _with_loop_access(prepared) do

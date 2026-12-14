@@ -18,7 +18,7 @@ import PipeWireAO: start!, stop!
 
 export PipeWireHILConfiguration, PreparedPipeWireHIL
 export PipeWireExposureRecord
-public validate_acquisition_source, acquisition_record
+public validate_acquisition_source, acquisition_record, command_metadata, hil_boundary
 public validate_hil_system, validate_wire_contract
 export PipeWireHILError, prepare_pipewire_hil, exchange_frame!
 export retire_expired_frame!

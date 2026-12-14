@@ -40,6 +40,7 @@ function prepare_optical_startup end
 "Prepare and warm a sealed managed CPU lockstep configuration without connecting to PipeWire."
 function prepare_lockstep_startup end
 
+"""Closed family of simulation configurations produced by the schema parser."""
 abstract type AbstractConfiguration end
 
 const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024

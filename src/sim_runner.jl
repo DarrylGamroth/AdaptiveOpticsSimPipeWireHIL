@@ -16,8 +16,11 @@ function strategy(name = get(ENV, "PIPEWIREAO_SIM_IDLE_STRATEGY", "yielding"))
     throw(ArgumentError("simulator idle strategy must be yielding or busy-spin, got $(repr(name))"))
 end
 
+"""Return the active polling strategy, or yielding outside a simulation scope."""
 current_strategy() = isassigned(ACTIVE) ? ACTIVE[] : Agent.YieldingIdleStrategy()
+"""Return the active strategy, or read PIPEWIREAO_SIM_IDLE_STRATEGY outside a scope."""
 configured_strategy() = isassigned(ACTIVE) ? ACTIVE[] : strategy()
+"""Return the configuration spelling of a polling strategy."""
 name(::Agent.YieldingIdleStrategy) = "yielding"
 name(::Agent.BusySpinIdleStrategy) = "busy-spin"
 

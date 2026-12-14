@@ -24,12 +24,29 @@ function _acquisition_clock(metadata)
     timing !== nothing && timing.has_start || _capture_error("PipeWire capture requires an explicit exposure start")
     return timing
 end
+
+"""
+    capture_pipewire_model_time_origin(metadata)
+
+Use the explicit exposure start in nanoseconds as model time zero. Retain its
+clock, acquisition domain and generation. Missing identity or exposure start
+raises an `AlgorithmGraphError`.
+"""
 function capture_pipewire_model_time_origin(metadata)
     identity=acquisition_identity(metadata)
     identity===nothing && _capture_error("PipeWire model-time capture requires acquisition identity")
     timing=_acquisition_clock(metadata)
     return PipeWireAcquisitionTimeOrigin(timing.start_nanoseconds,timing.clock,identity.domain,identity.generation)
 end
+
+"""
+    capture_pipewire_model_timestamp(metadata, origin)
+
+Capture elapsed nanoseconds since `origin`, with source and timing provenance.
+Require an explicit start and duration, the original clock, domain and generation,
+and a nonnegative elapsed time representable as `Int64`. Invalid metadata or an
+out-of-range timestamp raises an `AlgorithmGraphError`.
+"""
 function capture_pipewire_model_timestamp(metadata,origin::PipeWireAcquisitionTimeOrigin)
     identity=acquisition_identity(metadata)
     identity===nothing && _capture_error("PipeWire model-time capture requires acquisition identity")
