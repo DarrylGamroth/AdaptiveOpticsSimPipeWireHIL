@@ -1,3 +1,5 @@
+include("conditions.jl")
+
 function wire_configuration(options, remote, control_node)
     return PipeWireHILConfiguration(;
         remote,
@@ -130,6 +132,7 @@ function run_prepared!(
             FrameAccess(pipewire), options, mailbox, state,
             max(options.pacing_period_ns, Int64(1)), reset_owner!, now_ns;
             after = () -> state.running || save_phase_timing!(phase),
+            conditions = science.boundary,
         )
         Bootstrap.cancelled(runtime) && return nothing
         if !state.running
@@ -149,10 +152,13 @@ function run_prepared!(
         model_time_sequence(science.driver) == sequence ||
             error("model-time sequence differs from source")
         frame_timing = free_running ? nothing : completed_frame_timing(frame_command_timing(pipewire))
-        PupilOutput.sample!(pupil; generation = UInt64(state.generation), model_ns)
         # Throttle admission retains the completed-exchange host measurement.
         completed_ns = SourceControl.observe_clock!(state, Clocks.time_nanos(clock))
-        OpticalObservation.sample!(observation, free_running ? completed_ns : frame_timing, model_ns, completed_ns)
+        # Production-only diagnostics would mislabel a lab exposure.
+        if !lab_selected(science.boundary)
+            PupilOutput.sample!(pupil; generation = UInt64(state.generation), model_ns)
+            OpticalObservation.sample!(observation, free_running ? completed_ns : frame_timing, model_ns, completed_ns)
+        end
         # Observation enqueue/copy work finishes after its throttle decision.
         # This distinct measurement preserves saved optical-finish timing and
         # skip-to-next-phase pacing after all exchange/observation work.
@@ -210,7 +216,8 @@ function run_source!(
         options = merge(options, (; pupil_output_status = () -> PupilOutput.status(pupil)))
         observation = prepare_observation(config, science)
         options.owner_check()
-        mailbox = SourceControl.Mailbox(source_instance)
+        science = prepare_conditions(config, science, free_running)
+        mailbox = SourceControl.Mailbox(source_instance; conditions = science.boundary isa CalibrationSource)
         report!(options, mailbox, state)
         mirror_properties = PipeWireAORTC.InstrumentDefinition.mirror_properties(options)
         command_properties = command_mirror_properties(
@@ -414,7 +421,8 @@ function precompile_lockstep_startup(config, prepared)
         # The synthetic frame node must differ from every declared command node.
         name_length = maximum(ncodeunits, Configuration.command_items(config.command_node)) + 1
         wire = wire_configuration(config, "offline", repeat("_", name_length))
-        mailbox = SourceControl.Mailbox(Int64(1))
+        science = prepare_conditions(config, science, false)
+        mailbox = SourceControl.Mailbox(Int64(1); conditions = science.boundary isa CalibrationSource)
         mirror_properties = PipeWireAORTC.InstrumentDefinition.mirror_properties(config)
         precompile(
             prepare_lockstep_transport,

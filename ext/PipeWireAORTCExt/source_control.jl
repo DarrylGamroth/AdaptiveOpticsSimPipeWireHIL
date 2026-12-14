@@ -26,12 +26,22 @@ end
 # scientific duties and publishes the completed cursor under the same loop lock.
 function consume!(
     access::F, options, mailbox, state, period, reset::R, now_ns;
-    after::A = () -> nothing,
+    after::A = () -> nothing, conditions = nothing,
 ) where {F,R,A}
     mailbox.ready[] || return nothing
     kind, token, running = access(_ -> SourceControl.pending(mailbox))
     if kind != SourceControl.INITIAL
-        result = SourceControl.apply!(state, kind, token, running, now_ns, period, reset)
+        result = if kind == SourceControl.LAB || kind == SourceControl.PRODUCTION
+            if !(conditions isa CalibrationSource) || !state.running || state.completed ||
+                    token <= state.last_request_id
+                Int32(-Base.Libc.EINVAL)
+            else
+                state.last_request_id = token
+                select_conditions!(conditions, kind == SourceControl.LAB)
+            end
+        else
+            SourceControl.apply!(state, kind, token, running, now_ns, period, reset)
+        end
         if result == 0
             after()
             kind == SourceControl.RESET && report!(options, mailbox, state)

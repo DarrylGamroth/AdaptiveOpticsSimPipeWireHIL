@@ -125,7 +125,36 @@ end
 end
 
 include("synthetic_graphs.jl")
-using .SyntheticGraphs: pupil_source_documents
+using .SyntheticGraphs: pupil_source_documents, lockstep_documents
+import AdaptiveOpticsSim.AlgorithmGraphs as Graphs
+
+@testset "lockstep switches the detector at a completed command" begin
+    mktempdir() do directory
+        (; config) = lockstep_documents(directory; applied=true)
+        options = PipeWireAORTC.AOSOwner.configuration(config)
+        science = Managed.prepare_lockstep(options, nothing, Returns(nothing))
+        @test Managed.prepare_conditions(options, science, true) === science
+        source = Managed.prepare_conditions(options, science, false).boundary
+        @test !Managed.lab_selected(source)
+        frame = Graphs.hil_frame_buffer(source)
+        @test frame === Graphs.hil_frame_buffer(science.boundary)
+        for (index, lab) in enumerate((false, true, true, false))
+            Managed.select_conditions!(source, lab)
+            sample = Graphs.step_hil_frame_at!(source, science.driver)
+            @test sample.sequence == model_time_sequence(science.driver) == index
+            if lab
+                @test frame == Graphs.hil_frame_buffer(source.lab)
+                @test !all(iszero, frame)
+            end
+            Graphs.hil_command_buffer(source) .= index
+            Graphs.adopt_hil_command!(source, sample.sequence)
+        end
+        @test Graphs.hil_boundary_status(source.lab).frame_sequence == 3
+        Graphs.reset_hil_boundary!(source, science.driver)
+        @test !Managed.lab_selected(source)
+        @test model_time_sequence(science.driver) == 0
+    end
+end
 
 @testset "managed pupil source warmup restores model and command state" begin
     mktempdir() do directory

@@ -108,7 +108,7 @@ function write_documents(directory, graphs, bindings, sensors, source;
     return (; config, document)
 end
 
-function lockstep_documents(directory; total_exchanges=2)
+function lockstep_documents(directory; total_exchanges=2, applied=false)
     frame_schema = "test.modal.opd/1"
     command_schema = "test.modal.coefficients/1"
     basis = reshape(Float32.(1:8), 2, 2, 2)
@@ -125,6 +125,7 @@ function lockstep_documents(directory; total_exchanges=2)
     wire = Dict("frame_encoding" => "uint16", "frame_schema" => frame_schema,
         "command_schema" => command_schema, "command_scale" => 1)
     launch = merge(wire, Dict("version" => 3, "command_input" => "command",
+        "applied_command_observation" => applied,
         "frame_output" => "frame", "frame_shape" => [2, 2], "command_count" => 2,
         "rate" => 500, "exposure_ns" => 2_000_000, "total_exchanges" => total_exchanges,
         "pacing_rate_hz" => 25))

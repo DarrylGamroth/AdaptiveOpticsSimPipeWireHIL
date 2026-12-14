@@ -54,6 +54,21 @@ needed, `pacing_period_ns` to limit the run and set its wall cadence.
 Optical startup prepares the model and buffers. The first
 live inputs produce the first camera exposures.
 
+### Lab exposures in a running session
+
+A managed lockstep plant with applied-command observation and a declared
+`calibration` graph prepares both boundaries at startup. It advertises
+`pipewireao.source-conditions.version` to the RTC. Source selection takes
+effect between complete exchanges. The reply reports the last completed
+exposure on the previous source.
+
+During lab acquisition the calibration graph receives the same applied
+commands as the production graph. Only its detector image goes to the
+existing camera stream. Production time continues to advance. Production
+pupil and optical diagnostics pause until the RTC restores production.
+Reset selects production. This mode adds a second optical computation
+during lab exposures and holds both models in memory.
+
 ### Continue a lockstep exchange after a missed command deadline
 
 A lockstep owner can give `exchange_frame!` an absolute `time_ns()` deadline.
