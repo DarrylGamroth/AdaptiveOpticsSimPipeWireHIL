@@ -69,12 +69,28 @@ function outstanding_multi_command(; frame_sequence=1)
     return (; boundary, configuration, states, sequence)
 end
 
+@testset "Rejected observation leaves the free-running boundary untouched" begin
+    boundary = multi_command_boundary(; calibration = true)
+    configuration = multi_command_configuration()
+    observation = (tiptilt = "obs-tt", woofer = "obs-w", tweeter = "obs-t")
+    before = AlgorithmGraphs.hil_boundary_status(boundary)
+    @test before.active_probe_sequence == 0
+    for _ in 1:2
+        @test_throws "optional observation requires" prepare_pipewire_hil(
+            boundary, configuration; applied_command_node_name = observation
+        )
+        @test AlgorithmGraphs.hil_boundary_status(boundary) == before
+    end
+end
+
 @testset "free-running groups retain and adopt complete acquisitions" begin
     adapter = AdaptiveOpticsSimPipeWireHIL
     boundary = multi_command_boundary(; calibration=true)
     states = adapter._prepare_exchange_state(hil_frame_buffer(boundary),
         hil_command_buffer(boundary), multi_command_configuration())
     acquisition = adapter._prepare_free_running(boundary, states)
+    @test AlgorithmGraphs.hil_boundary_status(boundary).active_probe_sequence == 0
+    AlgorithmGraphs.adopt_hil_probe!(boundary, UInt64(1))
     source = adapter._frame_state(states)
     prepared = (; state=states, boundary, applied_command_source=nothing)
     source.frame_published[] = 2

@@ -881,6 +881,11 @@ buffer and requires a caller-owned model-time driver and UInt16 transport.
 The exchange owner holds the loan through frame generation and metadata
 publication. If no buffer is available, the model waits before advancing.
 
+For a free-running calibration boundary the last preparation step adopts the
+initial command as probe 1. Validation or connection errors before that step
+leave the probe sequence unchanged. If adoption itself fails, reset or replace
+the boundary before preparing it again.
+
 Optional source parameter hooks use the public PipeWireAO `Stream` contract.
 They may stage bounded controls; they must not run simulation, change admission,
 or reset an exchange. The owner applies controls after `exchange_frame!` returns.
@@ -1026,6 +1031,11 @@ function prepare_pipewire_hil(
             for stream in _command_streams(_applied_source_streams(applied_command_source))
                 _wait_for_node(prepared, stream, configuration.timeout_ns, "applied_command_node_name")
             end
+        end
+        # Commit only after every endpoint is prepared. Probe numbers count
+        # adoptions independently of the originating camera sequence.
+        if free_running !== nothing
+            AlgorithmGraphs.adopt_hil_probe!(boundary, UInt64(1))
         end
         return prepared
     catch exception

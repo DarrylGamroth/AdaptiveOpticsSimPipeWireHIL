@@ -3,7 +3,12 @@
     _with_private_core() do remote
         boundary = multi_command_boundary(; calibration=true)
         configuration = multi_command_configuration(; remote)
+        observation = (tiptilt = "obs-tt", woofer = "obs-w", tweeter = "obs-t")
+        @test_throws "optional observation requires" prepare_pipewire_hil(
+            boundary, configuration; applied_command_node_name = observation
+        )
         prepared = prepare_pipewire_hil(boundary, configuration)
+        @test AlgorithmGraphs.hil_boundary_status(boundary).active_probe_sequence == 1
         callback = LiveMultiCommandProducer()
         native = nothing
         try

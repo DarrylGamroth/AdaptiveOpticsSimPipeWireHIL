@@ -28,9 +28,6 @@ function _prepare_free_running(boundary::AlgorithmGraphs.PreparedGraphCalibratio
     end
     pending = [FreeRunningCommandSet(UInt64(0), Int64(0),
         map(port -> zero(port.command), ports), falses(length(ports))) for _ in 1:8]
-    # Probe 1 installs the initial graph command. Subsequent probe indices
-    # count adoptions separately from the originating camera sequence.
-    AlgorithmGraphs.adopt_hil_probe!(boundary, UInt64(1))
     return FreeRunningAcquisition(receivers, pending, UInt64(0), UInt64(0), UInt64(0))
 end
 
