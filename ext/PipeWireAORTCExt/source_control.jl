@@ -29,10 +29,10 @@ function consume!(
     after::A = () -> nothing, conditions = nothing,
 ) where {F,R,A}
     mailbox.ready[] || return nothing
-    kind, token, running = access(_ -> SourceControl.pending(mailbox))
+    kind, token, running = access(_ -> SourceControl.resolve_pending!(mailbox))
     if kind != SourceControl.INITIAL
         result = if kind == SourceControl.LAB || kind == SourceControl.PRODUCTION
-            if !(conditions isa CalibrationSource) || !state.running || state.completed ||
+            if !supports_lab_exposures(conditions) || !state.running || state.completed ||
                     token <= state.last_request_id
                 Int32(-Base.Libc.EINVAL)
             else

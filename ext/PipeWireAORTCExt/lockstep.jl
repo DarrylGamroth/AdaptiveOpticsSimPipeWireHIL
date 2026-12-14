@@ -181,7 +181,7 @@ function run_prepared!(
 end
 
 function run_source!(
-    ::Val{3}, options, config, prepared;
+    ::WavefrontSensorMode, options, config, prepared;
     clock::Clocks.AbstractNanoClock = Clocks.SystemNanoClock(),
 )
     runtime = options.bootstrap_runtime
@@ -217,7 +217,7 @@ function run_source!(
         observation = prepare_observation(config, science)
         options.owner_check()
         science = prepare_conditions(config, science, free_running)
-        mailbox = SourceControl.Mailbox(source_instance; conditions = science.boundary isa CalibrationSource)
+        mailbox = SourceControl.Mailbox(source_instance; conditions = supports_lab_exposures(science.boundary))
         report!(options, mailbox, state)
         mirror_properties = PipeWireAORTC.InstrumentDefinition.mirror_properties(options)
         command_properties = command_mirror_properties(
@@ -339,7 +339,7 @@ owner_cancelled(::InterruptException, runtime) = Bootstrap.clean_cancel(runtime)
 owner_cancelled(error, runtime) = false
 
 
-function validate_invocation(::Val{3}, options)
+function validate_invocation(::WavefrontSensorMode, options)
     options.physical_offsets === nothing ||
         throw(ArgumentError("lockstep HIL does not accept --physical-offsets"))
     all(name -> name ∉ (options.control_node, options.bootstrap_node), Configuration.command_items(options.command_node)) ||
@@ -422,7 +422,7 @@ function precompile_lockstep_startup(config, prepared)
         name_length = maximum(ncodeunits, Configuration.command_items(config.command_node)) + 1
         wire = wire_configuration(config, "offline", repeat("_", name_length))
         science = prepare_conditions(config, science, false)
-        mailbox = SourceControl.Mailbox(Int64(1); conditions = science.boundary isa CalibrationSource)
+        mailbox = SourceControl.Mailbox(Int64(1); conditions = supports_lab_exposures(science.boundary))
         mirror_properties = PipeWireAORTC.InstrumentDefinition.mirror_properties(config)
         precompile(
             prepare_lockstep_transport,

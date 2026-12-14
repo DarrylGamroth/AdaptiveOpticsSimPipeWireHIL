@@ -103,14 +103,14 @@ function observe_applied!(source, transport, command, sequence, pts)
     return nothing
 end
 
-const OpticalMode = Union{Val{4},Val{6}}
+const OpticalMode = Union{ExternalPupilMode,ClockedOpticalMode}
 
-function validate_invocation(::OpticalMode, options)
+function validate_invocation(mode::OpticalMode, options)
     if options.physical_offsets !== nothing || options.phase_timing_directory !== nothing ||
         options.optical_diagnostics_cpu !== nothing || options.pupil_output_cpu !== nothing
         throw(ArgumentError("managed optical mode uses its declared source and exposure ports"))
     end
-    input_node = options.version == 6 ? options.command_node : options.pupil_node
+    input_node = mode isa ClockedOpticalMode ? options.command_node : options.pupil_node
     for node in (input_node, values(options.sensor_nodes)...)
         node ∉ (options.control_node, options.bootstrap_node) ||
             throw(ArgumentError("source, bootstrap and data nodes must be distinct"))
@@ -120,7 +120,7 @@ end
 
 # The RTC extension resolves shared authored assets while cold. HIL owns the
 # resulting graph, execution state and PipeWire data ports on this task.
-function prepare_optics(options, ::Val{4})
+function prepare_optical_ports(options)
     return PipeWireAORTC.InstrumentExport.prepare_external_pupil_ports(
         options.plant.definition;
         settings = options.plant.settings,
@@ -130,8 +130,10 @@ function prepare_optics(options, ::Val{4})
     )
 end
 
-function prepare_optics(options, ::Val{6})
-    science = prepare_optics(options, Val(4))
+prepare_optics(options, ::ExternalPupilMode) = prepare_optical_ports(options)
+
+function prepare_optics(options, ::ClockedOpticalMode)
+    science = prepare_optical_ports(options)
     return prepare_clocked_source(options, science; check = options.owner_check)
 end
 
@@ -179,7 +181,7 @@ function propagation_checkpoint!(control::OpticalControl, period::Int64)
     while true
         Bootstrap.cancelled(options.bootstrap_runtime) && throw(DiscardOpticalStep())
         if mailbox.ready[]
-            kind, token, _ = access(_ -> SourceControl.pending(mailbox))
+            kind, token, _ = access(_ -> SourceControl.resolve_pending!(mailbox))
             # A held Reset needs the graph to unwind before touching its storage.
             if kind == SourceControl.RESET && !state.running && token > state.last_request_id
                 throw(DiscardOpticalStep())
@@ -244,7 +246,7 @@ function prepare_optical_startup(options, mode::OpticalMode, owner_check)
     @info "Preparing optical model" owner=options.control_node backend=options.backend
     model = @timed prepare_optics(options, mode)
     @info "Optical model prepared" owner=options.control_node wall_seconds=model.time compile_seconds=model.compile_time
-    clocked = mode === Val(6)
+    clocked = mode isa ClockedOpticalMode
     execution = ExternalPupil.prepare(
         model.value;
         clocked,
@@ -259,14 +261,14 @@ end
 function Simulation.prepare_optical_startup(config::AbstractString)
     options = Configuration.configuration(config)
     options.backend === :cpu || throw(ArgumentError("optical precompilation requires CPU"))
-    mode = Val(options.version)
+    mode = managed_mode(options.version)
     mode isa OpticalMode || throw(ArgumentError("expected a managed optical configuration"))
     Configuration.requires_proper(options) && Configuration.load_instrument(:Proper)
     options = merge(options, (; control_node = "optical precompile"))
     return Base.invokelatest(prepare_optical_startup, options, mode, Returns(nothing))
 end
 
-function run_source!(mode::OpticalMode, options, config)
+function run_source!(mode::OpticalMode, options, config, ::Nothing)
     idle_strategy = options.idle_strategy
     # Pass the same configuration fields and owner label as the offline entry point.
     cold_options = merge(config, (; control_node = options.control_node))
@@ -274,7 +276,7 @@ function run_source!(mode::OpticalMode, options, config)
     science = execution.science
     options = merge(options, (; configuration_sha256 = Common.sha256_file(options.config_path)))
     runtime = options.bootstrap_runtime
-    clocked = mode === Val(6)
+    clocked = mode isa ClockedOpticalMode
     streams = ExternalPupil.stream_options(
         science, options.pupil_node, options.sensor_nodes;
         sensor_buffers = options.sensor_buffers,

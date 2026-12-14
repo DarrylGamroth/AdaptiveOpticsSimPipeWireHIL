@@ -19,6 +19,26 @@ const Observation = Managed.OpticalObservation
     ])
 end
 
+@testset "managed source modes and lab capability" begin
+    for (version, mode) in enumerate((Managed.WavefrontSensorMode, Managed.ExternalPupilMode,
+            Managed.PupilSourceMode, Managed.ClockedOpticalMode))
+        @test Managed.managed_mode(version + 2) isa mode
+    end
+    @test_throws ArgumentError Managed.managed_mode(2)
+    @test_throws ArgumentError Managed.managed_mode(7)
+    @test !Managed.supports_lab_exposures(nothing)
+    source = Managed.CalibrationSource(:production, :lab, false)
+    for selected in (false, true, false)
+        @test Managed.select_conditions!(source, selected) == 0
+        @test Managed.supports_lab_exposures(source)
+        @test Managed.lab_selected(source) == selected
+    end
+    handle = ThreadPinning.@spawnat 1 nothing
+    wait(handle)
+    @test istaskdone(handle)
+    @test isnothing(fetch(handle))
+end
+
 @testset "managed acquisition seed and exposure" begin
     parameters = (; rows=4, columns=4, wavelength_m=0.8e-6, exposure_duration_s=0.0005,
         quantum_efficiency=0.5, rng_seed=17, photon_rate_schema="test.photon-rate.f32/1",

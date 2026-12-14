@@ -18,12 +18,17 @@ Julia project, then add the package from the registry.
 ```julia
 using Pkg
 Pkg.Registry.add(url="https://github.com/DarrylGamroth/PackageRegistry.git")
-Pkg.add(name="AdaptiveOpticsSimPipeWireHIL", version=v"0.5.13")
+Pkg.add(name="AdaptiveOpticsSimPipeWireHIL", version=v"0.6.0")
 Pkg.build("AdaptiveOpticsSimPipeWireHIL")
 ```
 
 Keep the resolved `Manifest.toml` with the simulator environment so the
 launcher uses the tested commit.
+
+Managed simulations use PipeWireAORTC 0.8. A plant can extend
+`AdaptiveOpticsSimPipeWireHIL.command_metadata(boundary, schema)` to declare
+additional metadata before a command port connects. The exchange owner can
+retrieve the original plant with `AdaptiveOpticsSimPipeWireHIL.hil_boundary(prepared)`.
 
 ## Run a simulation
 

@@ -73,6 +73,7 @@ mutable struct Publisher{S,O}
     transport_dropped::Atomic{UInt64}
     gaps::Atomic{UInt64}
     sequence::UInt64 # worker-owned last staged source sequence in this generation
+    # ThreadPinning may return a StableTask. Keep the public wait/fetch handle.
     task::Any
 end
 

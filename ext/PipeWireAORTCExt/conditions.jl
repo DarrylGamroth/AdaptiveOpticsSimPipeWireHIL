@@ -73,6 +73,9 @@ function prepare_conditions(config, science, free_running)
     return merge(science, (; boundary = CalibrationSource(science.boundary, lab, false)))
 end
 
+supports_lab_exposures(::Any) = false
+supports_lab_exposures(::CalibrationSource) = true
+
 lab_selected(::Any) = false
 lab_selected(source::CalibrationSource) = source.selected
 function select_conditions!(source::CalibrationSource, lab)

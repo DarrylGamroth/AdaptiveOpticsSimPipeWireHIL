@@ -58,6 +58,7 @@ mutable struct Observation{S,U,I,V,M}
     generation::UInt64
     next_sample_ns::Union{Nothing,Int64}
     host_ns::Union{Nothing,Int64}
+    # ThreadPinning may return a StableTask. Keep the public wait/fetch handle.
     task::Any
 end
 
