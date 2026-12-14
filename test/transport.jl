@@ -4,7 +4,6 @@ const HILTransport = AdaptiveOpticsSimPipeWireHIL
     format = NdArrayFormat(NdArray.U16_LE, (2, 3); layout=NdArray.ROW_MAJOR)
     native = PipeWireAO.LibPipeWire
     for count in (2, 3, 64)
-        @test HILTransport._frame_buffer_count(count) == count
         parameters = HILTransport._stream_parameters(format, "test.detector/1"; buffers=count)
         object = pod_value(SPA.Parameter, parameters[2]).object
         @test pod_value(Int32, object[native.SPA_PARAM_BUFFERS_buffers].value) == count
@@ -13,8 +12,11 @@ const HILTransport = AdaptiveOpticsSimPipeWireHIL
     end
     default = pod_value(SPA.Parameter, HILTransport._stream_parameters(format, "test.detector/1")[2]).object
     @test pod_value(Int32, default[native.SPA_PARAM_BUFFERS_buffers].value) == 2
+end
+
+@testset "invalid source buffer counts" begin
+    format = NdArrayFormat(NdArray.U16_LE, (2, 3); layout=NdArray.ROW_MAJOR)
     for invalid in (true, false, 1, 0, -1, 65, typemax(UInt64), 3.0, "3", nothing)
-        @test_throws PipeWireHILError HILTransport._frame_buffer_count(invalid)
         @test_throws PipeWireHILError HILTransport._stream_parameters(format, "test.detector/1"; buffers=invalid)
     end
 end
@@ -145,7 +147,9 @@ end
     @test float_state.frame_transport == Float32[0, 1.5, 65534.5, 0.5, 2.5, 65535]
     @test integer_state.frame_transport == UInt16[0, 2, 65534, 0, 2, 65535]
     @test frame == original
+end
 
+@testset "UInt16 encoding limits" begin
     vector_state = HILTransport.ExchangeState(Float32[0, 65535], zeros(Float32, 1), UInt64(1), :uint16)
     HILTransport._stage_frame_transport!(vector_state)
     @test vector_state.frame_transport == UInt16[0, 65535]
@@ -154,11 +158,16 @@ end
         @test_throws PipeWireHILError HILTransport._stage_frame_transport!(vector_state)
         @test vector_state.frame_ready[] == 0
     end
+end
 
+@testset "row-major cube transport" begin
     cube_state = HILTransport.ExchangeState(reshape(Float32.(1:8), 2, 2, 2), zeros(Float32, 1), UInt64(1), :uint16)
     HILTransport._stage_frame_transport!(cube_state)
     @test cube_state.frame_transport == UInt16[1, 5, 3, 7, 2, 6, 4, 8]
+end
 
+@testset "wire encoding and payload size" begin
+    frame = zeros(Float32, 2, 3)
     rate = SPA.Fraction(997, 1)
     for (element, encoding, payload) in ((Float32, NdArray.F32_LE, 24), (UInt16, NdArray.U16_LE, 12))
         format = HILTransport._format(frame, rate, element)

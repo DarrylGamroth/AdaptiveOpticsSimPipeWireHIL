@@ -11,6 +11,7 @@ using Test
     include("completion.jl")
     include("sim_runner.jl")
 
+    include("command_fixtures.jl")
     include("acquisition.jl")
     include("exchange.jl")
     include("applied_command.jl")
@@ -25,17 +26,6 @@ using Test
     include("calibration.jl")
     include("optical_exposure_publication.jl")
     include("external_pupil_execution.jl")
-
-    @testset "row-major frame transport" begin
-        frame = reshape(Float32.(1:6), 2, 3)
-        state = AdaptiveOpticsSimPipeWireHIL.ExchangeState(
-            frame,
-            zeros(Float32, 1),
-            UInt64(1),
-        )
-        AdaptiveOpticsSimPipeWireHIL._stage_frame_transport!(state)
-        @test state.frame_transport == Float32[1, 3, 5, 2, 4, 6]
-    end
 
     Aqua.test_all(AdaptiveOpticsSimPipeWireHIL)
 end

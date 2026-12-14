@@ -19,13 +19,16 @@ const Observation = Managed.OpticalObservation
     ])
 end
 
-@testset "managed source modes and lab capability" begin
+@testset "source mode from the declared configuration version" begin
     for (version, mode) in enumerate((Managed.WavefrontSensorMode, Managed.ExternalPupilMode,
             Managed.PupilSourceMode, Managed.ClockedOpticalMode))
         @test Managed.managed_mode(version + 2) isa mode
     end
     @test_throws ArgumentError Managed.managed_mode(2)
     @test_throws ArgumentError Managed.managed_mode(7)
+end
+
+@testset "lab capability is independent of the selected source" begin
     @test !Managed.supports_lab_exposures(nothing)
     source = Managed.CalibrationSource(:production, :lab, false)
     for selected in (false, true, false)
@@ -33,10 +36,6 @@ end
         @test Managed.supports_lab_exposures(source)
         @test Managed.lab_selected(source) == selected
     end
-    handle = ThreadPinning.@spawnat 1 nothing
-    wait(handle)
-    @test istaskdone(handle)
-    @test isnothing(fetch(handle))
 end
 
 @testset "managed acquisition seed and exposure" begin

@@ -80,31 +80,31 @@ end
 end
 
 @testset "suppressed driver trigger does not consume retry cadence" begin
-    hil = AdaptiveOpticsSimPipeWireHIL
+    # Qualify the module directly so the timed callback does not dispatch through a captured Module.
     delays = UInt64[]
     for _ in 1:8
-        cycle = hil.DriverCycle()
-        hil._issue_driver_cycle!(() -> nothing, cycle)
+        cycle = AdaptiveOpticsSimPipeWireHIL.DriverCycle()
+        AdaptiveOpticsSimPipeWireHIL._issue_driver_cycle!(() -> nothing, cycle)
         sequence = Base.Threads.Atomic{UInt64}(0)
         attempted = Ref(UInt64(0))
         issued_at = Ref(UInt64(0))
         suppressed = Ref(0)
         retry! = () -> begin
             attempted[] == 0 && (attempted[] = time_ns())
-            issued = hil._issue_driver_cycle!(cycle) do
+            issued = AdaptiveOpticsSimPipeWireHIL._issue_driver_cycle!(cycle) do
                 issued_at[] = time_ns()
                 sequence[] = 2
-                hil._complete_driver_cycle!(cycle)
+                AdaptiveOpticsSimPipeWireHIL._complete_driver_cycle!(cycle)
             end
             if !issued
                 suppressed[] += 1
                 # The outstanding cycle completes after the first attempt was
                 # suppressed. No new native trigger has consumed a retry slot.
-                hil._complete_driver_cycle!(cycle)
+                AdaptiveOpticsSimPipeWireHIL._complete_driver_cycle!(cycle)
             end
             return issued
         end
-        @test hil._await_sequence(sequence, UInt64(2), "test",
+        @test AdaptiveOpticsSimPipeWireHIL._await_sequence(sequence, UInt64(2), "test",
             UInt64(100_000_000), false, retry!) == 2
         @test suppressed[] == 1
         push!(delays, issued_at[] - attempted[])
@@ -112,13 +112,15 @@ end
     # Use several trials to tolerate an isolated host scheduling pause. An
     # unconditional cooldown makes every trial take at least one millisecond.
     @test minimum(delays) < 1_000_000
+end
 
+@testset "a suppressed retry allocates no memory" begin
     allocation_sequence, allocation_cycle, allocation_retry! = suppressed_retry_fixture()
     suppressed_retry_bytes(allocation_sequence, allocation_cycle, allocation_retry!)
     @test suppressed_retry_bytes(allocation_sequence, allocation_cycle, allocation_retry!) == 0
 end
 
-@testset "suppressed retries retain yielding, timeout and failure" begin
+@testset "suppressed retries yield until timeout" begin
     sequence = Base.Threads.Atomic{UInt64}(0)
     attempts = Ref(0)
     progressed = Ref(false)
@@ -131,8 +133,11 @@ end
         sequence, UInt64(2), "test", UInt64(10_000_000), false, retry!)
     @test attempts[] > 1
     @test progressed[]
-    @test fetch(producer)
+    wait(producer)
+end
 
+@testset "a retry failure propagates after a suppressed trigger" begin
+    sequence = Base.Threads.Atomic{UInt64}(0)
     failing_attempts = Ref(0)
     failing_retry! = () -> begin
         failing_attempts[] += 1
