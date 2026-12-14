@@ -45,7 +45,7 @@ context.modules = [
 
 
 function _with_private_core(
-    f; configuration_for=_private_core_configuration, spa_plugin_dir=nothing
+    f; configuration_for=_private_core_configuration, spa_plugin_dir=nothing, log_path=""
 )
     prefix = get(ENV, "PIPEWIREAO_HIL_TEST_PREFIX", String(PipeWireAO_jll.artifact_dir))
     failure_log_path = get(ENV, "PIPEWIREAO_HIL_TEST_FAILURE_LOG", "")
@@ -82,7 +82,9 @@ function _with_private_core(
                 stdout=log, stderr=log); wait=false)
             _wait_for_hil_condition(() -> ispath(joinpath(runtime, remote)))
             return withenv(environment...) do
-                f(remote)
+                result = f(remote)
+                Base.process_exited(daemon) && error("private PipeWire core exited during the test")
+                result
             end
         catch
             flush(log)
@@ -96,6 +98,11 @@ function _with_private_core(
             rethrow()
         finally
             _stop_hil_process(daemon)
+            if !isempty(log_path)
+                flush(log)
+                seekstart(log)
+                write(log_path, read(log))
+            end
             close(log)
         end
     end

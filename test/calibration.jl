@@ -363,7 +363,7 @@ end
     @test CalibrationGraphs.graph_step_sequence(graph) == CalibrationGraphs.model_time_sequence(driver) == calls[] == 1
 end
 
-@testset "calibration operation budget validation and original deadline" begin
+@testset "calibration operation timeout bounds" begin
     configuration = PipeWireHILConfiguration(
         remote="unused-private-core", frame_node_name="frame", command_node_name="command",
         frame_schema="test.calibration.f32/1", command_schema="test.calibration.f32/1",
@@ -381,16 +381,17 @@ end
     )
     @test_throws PipeWireHILError CalibrationTransport._calibration_timeout_ns(oversized_configuration, UInt64(typemax(Int64)) + UInt64(1))
     @test CalibrationTransport._calibration_timeout_ns(oversized_configuration, UInt64(typemax(Int64))) == UInt64(typemax(Int64))
-    # A completed earlier phase consumes the same budget as every later wait.
+end
+
+@testset "calibration phases share one deadline" begin
     timeout_ns = UInt64(1_000_000_000)
     started = time_ns() - UInt64(500_000_000)
     remaining = CalibrationTransport._calibration_remaining_ns(started, timeout_ns, "test.first-phase")
     @test 0 < remaining <= UInt64(500_000_000)
     @test CalibrationTransport._calibration_remaining_ns(started, timeout_ns, "test.next-phase") <= remaining
     expired_started = time_ns() - timeout_ns
-    for phase in ("calibration.driver", "calibration.probe", "calibration.publication")
-        @test_throws PipeWireHILError CalibrationTransport._calibration_remaining_ns(expired_started, timeout_ns, phase)
-    end
+    @test_throws "test.next-phase: operation completion deadline expired" CalibrationTransport._calibration_remaining_ns(
+        expired_started, timeout_ns, "test.next-phase")
 end
 
 @testset "adopted probe readback preserves demanded wire bits" begin
