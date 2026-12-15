@@ -10,6 +10,17 @@ over PipeWireAO. The instrument supplies the optical graph, wavefront-sensor
 numerical model and model time. The controller owns session admission and
 PipeWire links.
 
+## Detector range
+
+The raw UInt16 frame stream publishes the PipeWire node property
+`pipewireao.detector.max-adu` as an inclusive decimal maximum. A 12-bit
+camera publishes `4095` for 0–4095 ADU. The value comes from the ADC bit
+depth of the CMOS, EMCCD, InGaAs or HgCdTe avalanche detector feeding
+the selected frame output. Each optical sensor reports its own range.
+It describes digital clipping only. The property is absent for unknown
+bit depths, transformed frames, or a stream that can switch between
+science and calibration cameras with different limits.
+
 ## Install in an instrument simulator
 
 Use Julia 1.13 or later and a C compiler. Activate the instrument simulator's

@@ -70,7 +70,10 @@ function prepare_conditions(config, science, free_running)
     axes(hil_frame_buffer(lab)) == axes(hil_frame_buffer(science.boundary)) &&
         eltype(hil_frame_buffer(lab)) == eltype(hil_frame_buffer(science.boundary)) ||
         throw(ArgumentError("calibration camera contract differs from production"))
-    return merge(science, (; boundary = CalibrationSource(science.boundary, lab, false)))
+    return merge(science, (;
+        boundary = CalibrationSource(science.boundary, lab, false),
+        calibration_definition = system.definition,
+    ))
 end
 
 supports_lab_exposures(::Any) = false

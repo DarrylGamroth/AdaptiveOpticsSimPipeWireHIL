@@ -369,10 +369,15 @@ function prepare_optical_graph(
             AlgorithmGraphs.graph_input_contract(definition, first(input_contract)).schema ==
             last(input_contract) ||
             failure("command schema differs from its AOS graph input contract")
-        output_contract === nothing ||
-            AlgorithmGraphs.graph_output_contract(definition, first(output_contract)).schema ==
-            last(output_contract) ||
-            failure("response frame_schema differs from its AOS graph output contract")
+        if output_contract !== nothing
+            output = output_contract.output
+            AlgorithmGraphs.graph_output_contract(definition, output).schema ==
+                output_contract.frame_schema ||
+                failure("response frame_schema differs from its AOS graph output contract")
+            if output_contract.frame_type === UInt16
+                merge!(output_contract.properties, detector_properties(definition, output, :uint16))
+            end
+        end
         period === nothing ||
             foreach(node -> validate_period(node.config, period), definition.nodes)
         return prepare_algorithm_graph(definition; target, execution)
@@ -410,7 +415,8 @@ function prepare(
     )
     paths = configuration.optical.paths
     graphs = map(row -> graph(row.graph), paths)
-    observations = map(paths) do row
+    sensor_properties = map(row -> copy(row.sensor.properties), paths)
+    observations = map(paths, sensor_properties) do row, properties
         observation = (; output = row.output, sampling_node = row.sampling_node)
         row.response === nothing || (
             observation = merge(
@@ -421,8 +427,12 @@ function prepare(
                         (;
                             graph = graph(
                                 row.response.graph;
-                                output_contract = row.response.output =>
+                                output_contract = (;
+                                    row.response.output,
                                     row.response.frame_schema,
+                                    row.sensor.frame_type,
+                                    properties,
+                                ),
                             )
                         ),
                     )
@@ -467,7 +477,7 @@ function prepare(
         row.sensor.frame_type === UInt16 && eltype(image) ∉ (Float32, UInt16) &&
             failure("uint16 sensor encoding requires Float32 ADC codes or UInt16 pixels")
         validate_sensor_properties(row.sensor.properties, image, row.exposure_duration_ns)
-        properties = copy(row.sensor.properties)
+        properties = getproperty(sensor_properties, name)
         for prefix in ("optics.", "optics.unfringed.", "detector.")
             for suffix in (
                 "execution",

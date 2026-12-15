@@ -291,6 +291,7 @@ function test_preparation()
             @test prepared.execution.sequence == 0
             @test prepared.remote == "unopened-optical-core"
             @test length(prepared.options) == 3
+            @test !haskey(Dict(prepared.options[2].properties), "pipewireao.detector.max-adu")
             @test prepared.science.plant.graphs.camera !==
                 prepared.science.plant.graphs.second
             @test prepared.science.plant.observations.camera.response.graph !==
@@ -358,6 +359,7 @@ function test_preparation()
             prepared = Simulation.prepare(Simulation.load(save(product)))
             @test eltype(only(prepared.execution.buffers)) === UInt16
             @test prepared.options[2].format.element_type == Simulation.PipeWireAO.NdArray.U16_LE
+            @test Dict(prepared.options[2].properties)["pipewireao.detector.max-adu"] == "65535"
         end
         mktempdir() do directory
             product = clocked_bundle(directory)
