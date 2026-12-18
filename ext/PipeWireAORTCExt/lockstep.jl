@@ -356,7 +356,9 @@ end
 function prepare_observation(config, science)
     config.optical_observation || return nothing
     imaging = OpticalObservation.contracts().imaging_configuration(science.declaration)
-    return OpticalObservation.prepare(science.definition, science.graph; imaging)
+    return OpticalObservation.prepare(
+        science.definition, science.graph; imaging, host = config.backend === :cpu
+    )
 end
 
 function frame_detector_properties(config, science)

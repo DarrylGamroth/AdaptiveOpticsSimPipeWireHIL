@@ -412,3 +412,13 @@ function reset_pipewire_image_sources!(prepared::PreparedPipeWireHIL)
     _reset_image_owner!(prepared.image_owner)
     return prepared
 end
+
+# Only the optional worker checks readiness. Serialized with ImageProcess,
+# never entered by the producer or an RTC process callback.
+function _image_pending(prepared::PreparedPipeWireHIL, index::Int)
+    return with_image_stream(prepared, index) do stream
+        state = prepared.image_sources[index].state
+        state.pending && !state.failed[] &&
+            stream_state(stream) == PipeWireAO.LibPipeWire.PW_STREAM_STATE_STREAMING
+    end
+end

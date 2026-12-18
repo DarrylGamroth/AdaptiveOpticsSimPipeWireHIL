@@ -70,6 +70,27 @@ needed, `pacing_period_ns` to limit the run and set its wall cadence.
 Optical startup prepares the model and buffers. The first
 live inputs produce the first camera exposures.
 
+### Optical diagnostics during lockstep acquisition
+
+When enabled, the simulator sends a matched pupil and optional atmosphere
+snapshot through a private PipeWireAO copy queue. Each entry carries the
+source sequence and PTS. Reset closes this graph and creates an empty one
+for the new acquisition generation. The private graph requires
+`libpipewire-module-queue` in the simulator's PipeWireAO installation.
+
+The queue can hold four snapshots while the worker owns a fifth. At the
+20 Hz admission limit, four queued samples span four 50 ms sampling periods.
+At 480 × 480, the four pairs of Float32 planes occupy about 7 MiB, excluding
+transport pools and the worker's copy. The worker publishes paired RMS
+measurements in order and skips older focal and residual images while
+catching up. The linked RMS source finishes each pending handoff before
+the worker stages another measurement.
+
+The simulator does not wait for optical processing or a viewer. The existing
+50 ms admission interval and single in-flight snapshot transfer still apply.
+If processing falls further behind, the queue replaces its oldest waiting
+snapshot. A late or disconnected viewer can also miss samples downstream.
+
 ### Lab exposures in a running session
 
 A managed lockstep plant with applied-command observation and a declared
