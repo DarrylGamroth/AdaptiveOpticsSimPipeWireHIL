@@ -18,7 +18,7 @@ Julia project, then add the package from the registry.
 ```julia
 using Pkg
 Pkg.Registry.add(url="https://github.com/DarrylGamroth/PackageRegistry.git")
-Pkg.add(name="AdaptiveOpticsSimPipeWireHIL", version=v"0.6.2")
+Pkg.add(name="AdaptiveOpticsSimPipeWireHIL", version=v"0.6.3")
 Pkg.build("AdaptiveOpticsSimPipeWireHIL")
 ```
 
