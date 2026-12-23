@@ -7,9 +7,38 @@ module OpticalSimulationCUDATests
 using Test, CUDA
 using AdaptiveOpticsSimPipeWireHIL: Simulation, ExternalPupil, PipeWireHILError
 using AdaptiveOpticsSim.AlgorithmGraphs
+using AdaptiveOpticsSim: Backends
 using AdaptiveOpticsSim.Backends:
     AcceleratorComputeDevice, CUDABackend, HostComputeDevice, compute_device
 using ..OpticalSimulationTests: bundle, clocked_bundle, add_response!, graph_file, save
+
+@testset "CUDA exposure copies complete on the retained stream" begin
+    CUDA.stream!(CUDA.CuStream()) do
+        for T in (Float32, Float64)
+            expected = reshape(T.(1:35), 5, 7)
+            image = CuArray(expected)
+            context = Backends._current_device_execution_context(image)
+            dest = fill(T(NaN), size(image))
+            CUDA.pin(dest)
+            for sign in (one(T), -one(T))
+                copyto!(image, expected)
+                image .*= sign
+                fill!(dest, T(NaN))
+                @test ExternalPupil._copy_exposure_frame!(context, dest, image) === dest
+                @test CUDA.isdone(CUDA.stream())
+                @test dest == sign .* expected
+            end
+            @test_throws Backends.DimensionMismatchError ExternalPupil._copy_exposure_frame!(
+                context, zeros(T, 7, 5), image
+            )
+            fill!(dest, T(NaN))
+            # Exercise the generic fallback used when the retained context is not current.
+            invoke(ExternalPupil._copy_exposure_frame!,
+                Tuple{Any,Array{T,2},AbstractArray{T,2}}, context, dest, image)
+            @test dest == -expected
+        end
+    end
+end
 
 function image_after_sample(prepared)
     images = []

@@ -449,16 +449,7 @@ _copy_exposure_frame!(::Nothing, destination::Array, image::AbstractArray) =
     copyto!(destination, image)
 
 function _copy_exposure_frame!(context, destination::Array{T,N}, image::AbstractArray{U,N}) where {T,U,N}
-    GC.@preserve destination image begin
-        Backends._with_prepared_device_execution_context(context) do
-            try
-                Backends._copy_prepared_device_buffer!(context, destination, image)
-            finally
-                Backends._synchronize_prepared_device_execution_context_blocking!(context)
-            end
-        end
-    end
-    return destination
+    return Backends._read_prepared_device_buffer!(context, destination, image)
 end
 
 function copy_exposure!(execution, name, image, metadata)
