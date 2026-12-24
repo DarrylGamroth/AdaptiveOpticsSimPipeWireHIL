@@ -386,6 +386,35 @@ function validate_period(config::AlgorithmGraphs.MultiLayerAtmosphereOPDNodeConf
     return nothing
 end
 
+# Only the selected raw frame can describe the digitizer. A UInt16 transport
+# alone says nothing about the ADC, and a graph can contain several cameras.
+const DigitizingDetector = Union{
+    AlgorithmGraphs.CMOSAcquisitionNodeConfig,
+    AlgorithmGraphs.EMCCDAcquisitionNodeConfig,
+    AlgorithmGraphs.InGaAsAcquisitionNodeConfig,
+    AlgorithmGraphs.HgCdTeAvalancheAcquisitionNodeConfig,
+}
+
+function detector_properties(definition, output, encoding)
+    properties = Dict{String,String}()
+    encoding === :uint16 || return properties
+    for node in definition.nodes
+        if node.config isa DigitizingDetector &&
+                detector_output(node, output) in definition.outputs
+            bits = node.config.bits
+            if !isnothing(bits) && 1 <= bits <= 16
+                properties["pipewireao.detector.max-adu"] = string((1 << bits) - 1)
+            end
+            break
+        end
+    end
+    return properties
+end
+
+function detector_output(::AlgorithmGraphs.AlgorithmNodeDefinition{Name}, output) where {Name}
+    return graph_output(output, Name => :frame)
+end
+
 """
     prepare(configuration; target=HostComputeDevice(),
         execution=StreamGraphExecution(), node_types=builtin_graph_node_types(),
@@ -394,7 +423,7 @@ end
 Prepare owned numerical arrays, an AOS graph/HIL boundary and model-time driver.
 Select `:free_running` to hold each complete command across exposures. This
 opens no core and creates no session authority. Returns `definition`,
-`graph`, `boundary`, `driver`, and the native transport `configuration`.
+`graph`, `boundary`, `driver`, `frame_properties`, and the native transport `configuration`.
 """
 function prepare(
     configuration::Configuration;
@@ -419,7 +448,10 @@ function prepare(
     driver = FixedStepModelTimeDriver(
         PeriodicSchedule(; period_ns = configuration.period_ns)
     )
-    return (; definition, graph, boundary, driver, configuration = configuration.pipewire)
+    frame_properties = detector_properties(
+        definition, configuration.frame_output, configuration.pipewire.frame_encoding
+    )
+    return (; definition, graph, boundary, driver, frame_properties, configuration = configuration.pipewire)
 end
 
 """
@@ -454,7 +486,8 @@ function run!(
     admitted = Ref(false)
     completed = Ref(0)
     deadline = Ref(Int64(0))
-    transport = prepare_pipewire_hil(prepared.boundary, prepared.configuration)
+    options = hasproperty(prepared, :frame_properties) ? (; prepared.frame_properties) : (;)
+    transport = prepare_pipewire_hil(prepared.boundary, prepared.configuration; options...)
     try
         SimRunner.run!(idle_strategy) do
             if !admitted[]

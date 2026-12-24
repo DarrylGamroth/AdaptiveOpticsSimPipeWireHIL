@@ -358,7 +358,23 @@ end
 function prepare_observation(config, science)
     config.optical_observation || return nothing
     imaging = OpticalObservation.contracts().imaging_configuration(science.declaration)
-    return OpticalObservation.prepare(science.definition, science.graph; imaging)
+    return OpticalObservation.prepare(
+        science.definition, science.graph; imaging, host = config.backend === :cpu
+    )
+end
+
+function frame_detector_properties(config, science)
+    properties = Simulation.detector_properties(
+        science.definition, config.frame_output, config.frame_encoding
+    )
+    # A single stream can alternate between science and lab exposures.
+    if hasproperty(science, :calibration_definition)
+        calibration = Simulation.detector_properties(
+            science.calibration_definition, config.frame_output, config.frame_encoding
+        )
+        calibration == properties || empty!(properties)
+    end
+    return properties
 end
 
 function prepare_lockstep_transport(config, science, wire, mailbox, observation, mirror_properties;
@@ -392,6 +408,7 @@ function prepare_lockstep_transport(config, science, wire, mailbox, observation,
         frame_properties = merge(
             SourceControl.source_properties(mailbox),
             simulation_properties(config, science),
+            frame_detector_properties(config, science),
         ),
         frame_params = mailbox.parameters.params,
         on_frame_param_changed = SourceControl.ParameterChanged(mailbox),

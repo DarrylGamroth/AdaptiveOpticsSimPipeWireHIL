@@ -42,10 +42,15 @@ const PERIOD_NS = Int64(50_000_000)
 const PREPARATION_TIMEOUT_NS = Int64(30_000_000_000)
 const RMS_SHAPE = (1, 2)
 
+include("optical_queue.jl")
+
 mutable struct Observation{S,U,I,V,M}
     snapshot::S
     atmosphere_snapshot::U
     busy::Atomic{Bool}
+    queue::OpticalQueue
+    host::Bool
+    throttled::Atomic{UInt64}
     imaging::I
     values::V
     wavefront::V
@@ -86,7 +91,7 @@ function verify_product(values, contract)
     return nothing
 end
 
-function prepare(definition::AlgorithmGraphDefinition, graph; imaging = nothing)
+function prepare(definition::AlgorithmGraphDefinition, graph; imaging = nothing, host = true)
     declarations = contracts()
     config = declarations.guide_sensor(definition.nodes)
     selected = imaging === nothing ? declarations.default_imaging() : imaging
@@ -106,7 +111,8 @@ function prepare(definition::AlgorithmGraphDefinition, graph; imaging = nothing)
             axes(snapshot_values(atmosphere_snapshot)) == axes(snapshot_values(snapshot)) ||
                 throw(DimensionMismatch("atmosphere and pupil OPD axes must match"))
         end
-        pupil = Optics.PupilFunction(telescope, snapshot_values(snapshot))
+        queue = OpticalQueue(snapshot_values(snapshot), atmosphere_snapshot)
+        pupil = Optics.PupilFunction(telescope, queue.pupil)
         imaging = Optics.prepare_direct_imaging(pupil, source; zero_padding)
         Optics.form_direct_image!(imaging)
         intensity = Optics.intensity_values(Optics.direct_imaging_output(imaging))
@@ -122,6 +128,9 @@ function prepare(definition::AlgorithmGraphDefinition, graph; imaging = nothing)
             snapshot,
             atmosphere_snapshot,
             Atomic{Bool}(false),
+            queue,
+            host,
+            Atomic{UInt64}(0),
             imaging,
             focal,
             wavefront,
@@ -198,9 +207,8 @@ rms_source_options(snapshot, properties, reference_clock) = (
     ),
 )
 
-# One producer admits the complete cohort before advancing the graph. Its busy
-# flag stays set until the consumer releases every transfer, so independent
-# snapshot slots cannot pair different graph frames under observer backpressure.
+# The producer owns the graph through snapshot submission. Native publication
+# releases both transfers together, before any optional imaging work.
 function submit!(
     observation::Observation;
     generation = observation.generation,
@@ -212,16 +220,34 @@ function submit!(
         try_snapshot!(snapshot; generation, pts, model_time_ns) ||
             throw(ArgumentError("optical snapshot cohort was not free"))
     end
+    if observation.host
+        # Host transfers finish synchronously. Device polling must stay on the
+        # worker and may require more than one pass.
+        poll!(observation) || error("host snapshot transfer did not complete")
+    else
+        observation.queue.pending[] = true
+    end
     return true
 end
 
 function poll!(observation::Observation)
-    observation.busy[] || return false
     ready = true
     for snapshot in snapshots(observation)
         ready &= poll_snapshot!(snapshot)
     end
-    return ready
+    ready || return false
+    metadata = snapshot_metadata(observation.snapshot)
+    for snapshot in reference_snapshots(observation.atmosphere_snapshot)
+        snapshot_metadata(snapshot) == metadata ||
+            throw(ArgumentError("optical snapshot cohort metadata differs"))
+    end
+    observation.queue.pending[] = false
+    if metadata.generation == observation.generation
+        observation.queue.ready[] = true
+    else
+        release!(observation)
+    end
+    return true
 end
 
 function release!(observation::Observation)
@@ -233,67 +259,43 @@ function release!(observation::Observation)
 end
 
 function process_sample!(observation::Observation, pipewire)
-    poll!(observation) || return false
+    q = observation.queue
+    q.pending[] && poll!(observation)
+    q.full[] || return false
+    # A linked scalar stream must finish its previous handoff. Unlinked
+    # observers cannot hold up the image previews or the simulator.
+    if !isnothing(q.atmosphere) && AdaptiveOpticsSimPipeWireHIL._image_pending(pipewire, 3)
+        return false
+    end
     try
-        metadata = snapshot_metadata(observation.snapshot)
-        for snapshot in reference_snapshots(observation.atmosphere_snapshot)
-            snapshot_metadata(snapshot) == metadata ||
-                throw(ArgumentError("optical snapshot cohort metadata differs"))
+        sequence, pts = q.received[], q.pts
+        generation = observation.generation
+        if !isnothing(q.atmosphere)
+            observation.rms[1, 1] = pupil_rms_nm(q.atmosphere, observation.pupil)
+            observation.rms[1, 2] = pupil_rms_nm(q.pupil, observation.pupil)
+            # The worker is the sole writer. Keep the short scalar copy
+            # serialized with callbacks, including an idle callback.
+            with_image_stream(pipewire, 3) do _
+                stage_pipewire_image!(pipewire, 3, observation.rms, sequence, pts, generation)
+            end
         end
-        # Reset may have advanced the source generation during optional imaging.
-        metadata.generation == observation.generation || return false
-        form_products!(observation)
-        stage_pipewire_image!(
-            pipewire,
-            1,
-            observation.values,
-            metadata.sequence,
-            metadata.pts,
-            metadata.generation,
-        )
-        stage_pipewire_image!(
-            pipewire,
-            2,
-            observation.wavefront,
-            metadata.sequence,
-            metadata.pts,
-            metadata.generation,
-        )
-        stage_rms!(observation.atmosphere_snapshot, observation, pipewire, metadata)
+        # Drain scalar measurements first. Older previews would only replace
+        # each other during catch-up.
+        if sequence == q.published[]
+            Optics.form_direct_image!(observation.imaging)
+            form_focal_image!(
+                observation.values,
+                Optics.intensity_values(Optics.direct_imaging_output(observation.imaging)),
+            )
+            form_wavefront!(observation.wavefront, q.pupil, observation.pupil)
+            stage_pipewire_image!(pipewire, 1, observation.values, sequence, pts, generation)
+            stage_pipewire_image!(pipewire, 2, observation.wavefront, sequence, pts, generation)
+        end
     finally
-        release!(observation)
+        q.full[] = false
     end
     atomic_add!(observation.completed, UInt64(1))
     return true
-end
-
-stage_rms!(::Nothing, observation, pipewire, metadata) = nothing
-stage_rms!(snapshot, observation, pipewire, metadata) = stage_pipewire_image!(
-    pipewire, 3, observation.rms, metadata.sequence, metadata.pts, metadata.generation
-)
-
-function form_products!(observation::Observation)
-    Optics.form_direct_image!(observation.imaging)
-    form_focal_image!(
-        observation.values,
-        Optics.intensity_values(Optics.direct_imaging_output(observation.imaging)),
-    )
-    form_wavefront!(
-        observation.wavefront, snapshot_values(observation.snapshot), observation.pupil
-    )
-    form_rms!(observation.atmosphere_snapshot, observation)
-    return nothing
-end
-
-form_rms!(::Nothing, observation) = nothing
-function form_rms!(atmosphere_snapshot, observation)
-    observation.rms[1, 1] = pupil_rms_nm(
-        snapshot_values(atmosphere_snapshot), observation.pupil
-    )
-    observation.rms[1, 2] = pupil_rms_nm(
-        snapshot_values(observation.snapshot), observation.pupil
-    )
-    return nothing
 end
 
 # Spatial population RMS after removing pupil piston. Welford's update avoids
@@ -383,7 +385,7 @@ function worker!(observation::Observation, pipewire, cpu::Int)
         println(
             "OPTICAL_WORKER thread=$(Threads.threadid()) cpu=$(ThreadPinning.getcpuid())"
         )
-        while !observation.stop[]
+        while !observation.stop[] && !observation.failed[]
             process_sample!(observation, pipewire)
             GC.safepoint()
             yield()
@@ -425,15 +427,15 @@ warm!(
     cpu = nothing,
     clock::Clocks.AbstractNanoClock = Clocks.SystemNanoClock(),
 ) = nothing
-function pin_image_thread!(cpu::Integer)
+function pin_image_thread!(cpu::Integer, name::String)
     cpu > 1 || throw(ArgumentError("image thread CPU must exclude CPU0/1"))
     # pw_thread_loop_start passes only its name to the native thread creator.
     # Placement is deployment-owned and performed once before admission.
     root = "/proc/self/task"
     tids = filter(readdir(root)) do tid
-        strip(read(joinpath(root, tid, "comm"), String)) == "AOS-HIL-images"
+        strip(read(joinpath(root, tid, "comm"), String)) == name
     end
-    length(tids) == 1 || throw(ArgumentError("expected exactly one native image thread"))
+    length(tids) == 1 || throw(ArgumentError("expected exactly one $name thread"))
     tid = only(tids)
     run(pipeline(`taskset -pc $cpu $tid`; stdout = devnull))
     status = read(joinpath(root, tid, "status"), String)
@@ -453,7 +455,9 @@ function warm!(
     observation.generation = UInt64(frame_acquisition_generation(pipewire))
     cpu !== nothing && cpu > 1 ||
         throw(ArgumentError("observation worker CPU is not configured"))
-    pin_image_thread!(cpu)
+    open_queue!(observation; cpu)
+    pin_image_thread!(cpu, "AOS-HIL-images")
+    pin_image_thread!(cpu, "AOS-HIL-optics")
     start!(observation, pipewire, cpu)
     target = observation.completed[] + UInt64(1)
     submit!(observation; generation = observation.generation) ||
@@ -475,8 +479,8 @@ function warm!(
         yield()
     end
     reset_pipewire_image_sources!(pipewire)
-    # Keep the actual warmed task and its CUDA task-local state alive. The
-    # completion counter publishes only after the slot has been released.
+    # Keep the warmed task and its CUDA task-local state alive. The
+    # completion counter publishes only after the worker returns its planes.
     return nothing
 end
 
@@ -499,7 +503,10 @@ function sample!(observation::Observation, pts::Int64, model_ns::Int64, now::Int
     end
     observation.host_ns = now
     next = observation.next_sample_ns
-    next !== nothing && now < next && return false
+    if next !== nothing && now < next
+        atomic_add!(observation.throttled, UInt64(1))
+        return false
+    end
     observation.next_sample_ns = try
         Base.checked_add(now, PERIOD_NS)
     catch
@@ -522,6 +529,7 @@ function stop_worker!(observation::Observation)
     task = observation.task
     task === nothing || wait(task)
     observation.task = nothing
+    close(observation.queue)
     return nothing
 end
 

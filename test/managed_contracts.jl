@@ -2,7 +2,7 @@ module ManagedContractsTests
 
 using AdaptiveOpticsSimPipeWireHIL, Aqua, Test
 using AdaptiveOpticsSim.AlgorithmGraphs: cmos_acquisition_node, emccd_acquisition_node,
-    graph_step_sequence, model_time_sequence
+    algorithm_graph, graph_output, graph_step_sequence, model_time_sequence
 import PipeWireAORTC
 import ThreadPinning
 
@@ -50,6 +50,25 @@ end
         @test isnothing(Managed.validate_node_timing(node.config, (; exposure_ns=500_000)))
         @test_throws ArgumentError Managed.validate_node_timing(node.config, (; exposure_ns=500_001))
     end
+end
+
+@testset "detector limits belong to the selected raw output" begin
+    common = (; rows=4, columns=4, wavelength_m=0.8e-6, exposure_duration_s=0.0005,
+        quantum_efficiency=0.5, rng_seed=17, photon_rate_schema="test.photon-rate.f32/1",
+        frame_schema="test.frame.u16/1", full_well_e=94000.0)
+    camera = cmos_acquisition_node(:camera; common..., pixel_scale_arcsec=0.1, bits=12)
+    other = emccd_acquisition_node(:other; common..., normalized_pupil_sampling=0.25, bits=16)
+    graph(name) = algorithm_graph((camera, other); outputs=(graph_output(:raw, name => :frame),))
+    config = (; frame_output=:raw, frame_encoding=:uint16)
+    science = (; definition=graph(:camera))
+    expected = Dict("pipewireao.detector.max-adu" => "4095")
+    @test Managed.frame_detector_properties(config, science) == expected
+    @test Managed.frame_detector_properties(config, (; definition=graph(:other))) ==
+        Dict("pipewireao.detector.max-adu" => "65535")
+    @test Managed.frame_detector_properties(config, (; science..., calibration_definition=graph(:camera))) == expected
+    @test isempty(Managed.frame_detector_properties(config, (; science..., calibration_definition=graph(:other))))
+    @test isempty(Managed.frame_detector_properties((; config..., frame_encoding=:float32), science))
+    @test isempty(Managed.frame_detector_properties((; config..., frame_output=:pixels), science))
 end
 
 @testset "managed invocation and worker placement" begin

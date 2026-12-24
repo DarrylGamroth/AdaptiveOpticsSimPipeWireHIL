@@ -1,6 +1,6 @@
 const Diagnostics = Managed.OpticalObservation
 
-function diagnostics_graph()
+function diagnostics_graph(; reference=true)
     resolution = 16
     schema = "test.diagnostics.opd/1"
     pupil(name) = pupil_opd_composition_node(name; resolution,
@@ -10,6 +10,8 @@ function diagnostics_graph()
         source_photon_irradiance_m2_s=1.0, opd_schema=schema,
         photon_rate_schema="test.diagnostics.frame/1")
     flat() = zeros(Float32, resolution, resolution)
+    reference_outputs = reference ?
+        (graph_output(:atmosphere_opd, :atmosphere=>:pupil_opd),) : ()
     return algorithm_graph((pupil(:atmosphere), pupil(:pupil), sensor);
         inputs=(
             graph_input(:uncorrected, :atmosphere=>:uncompensated_opd, flat()),
@@ -19,7 +21,7 @@ function diagnostics_graph()
         links=(link(:atmosphere=>:pupil_opd, :pupil=>:uncompensated_opd),
             link(:pupil=>:pupil_opd, :sensor=>:opd)),
         outputs=(graph_output(:pupil_opd, :pupil=>:pupil_opd),
-            graph_output(:atmosphere_opd, :atmosphere=>:pupil_opd),
+            reference_outputs...,
             graph_output(:frame, :sensor=>:photon_rate)))
 end
 
@@ -66,11 +68,11 @@ function with_diagnostic_sinks(f, owner, options)
             end
             push!(links, connect_ports(core, registry, option.node_name, name))
         end
-        function receive(generation, sequence)
+        function receive(generation, sequence; indices=eachindex(captures))
             _wait_for_hil_condition() do
                 with_thread_loop_lock(loop) do _
-                    all(captures) do capture
-                        id = capture.identity
+                    all(indices) do i
+                        id = captures[i].identity
                         id !== nothing && id.generation == generation && id.sequence == sequence
                     end && return true
                     for stream in streams
@@ -139,13 +141,15 @@ end
                     surface .= reshape(Float32.(1:16) .* 2f-9, 1, 16)
                     step_graph!(graph)
                     observation.generation = frame_acquisition_generation(prepared)
+                    Diagnostics.open_queue!(observation)
                     pts = Int64(123)
                     period = Diagnostics.PERIOD_NS
                     @test Diagnostics.sample!(observation, PipeWireFrameCommandTiming(UInt64(1), pts, Int64(124)), Int64(0), Int64(0))
                     @test !Diagnostics.sample!(observation, pts, Int64(0), period - 1)
-                    @test !Diagnostics.sample!(observation, pts, Int64(0), period)
-                    @test observation.dropped[] == 1
-                    @test Diagnostics.process_sample!(observation, prepared)
+                    @test observation.throttled[] == 1
+                    _wait_for_hil_condition() do
+                        Diagnostics.process_sample!(observation, prepared)
+                    end
                     focal, residual, rms = receive(1, 1)
                     @test focal.identity == residual.identity == rms.identity
                     @test focal.pts == residual.pts == rms.pts == pts
@@ -162,12 +166,54 @@ end
                     @test maximum(abs, physical[mask] .- (corrected .- piston) .* 1e9) < 2e-5
                     @test all(isnan, physical[.!mask])
 
+                    # Hold the optical worker while publication continues. One
+                    # sample waits at the sink and four fit in the native FIFO.
+                    function publish(i)
+                        atmosphere .*= 2
+                        step_graph!(graph)
+                        @test Diagnostics.sample!(observation, pts + i, Int64(0), (i-1)*period)
+                        _wait_for_hil_condition(() -> !observation.busy[])
+                        @test observation.queue.published[] == i
+                    end
+                    for i in 2:6
+                        publish(i)
+                        i == 2 && _wait_for_hil_condition(() -> observation.queue.full[])
+                    end
+                    @test observation.dropped[] == 0
+                    for i in 2:6
+                        _wait_for_hil_condition(() -> Diagnostics.process_sample!(observation, prepared))
+                        @test observation.queue.received[] == i
+                        focus, wave, response = receive(1, i; indices=i == 6 ? (1:3) : (3:3))
+                        @test response.pts == pts + i
+                        @test response.wire[1] ≈ rms.wire[1] * 2^(i-1) rtol=1e-6
+                        @test focus.identity.sequence == wave.identity.sequence == (i == 6 ? 6 : 1)
+                    end
+                    # A longer stall replaces the two oldest queued planes,
+                    # never the sample already in the worker's possession.
+                    publish(7)
+                    _wait_for_hil_condition(() -> observation.queue.full[])
+                    for i in 8:13
+                        publish(i)
+                    end
+                    for i in (7, 10, 11, 12, 13)
+                        _wait_for_hil_condition(() -> Diagnostics.process_sample!(observation, prepared))
+                        @test observation.queue.received[] == i
+                        _, _, response = receive(1, i; indices=i == 13 ? (1:3) : (3:3))
+                        @test response.pts == pts + i
+                        @test response.wire[1] ≈ rms.wire[1] * 2^(i-1) rtol=1e-6
+                    end
                     @test Diagnostics.submit!(observation; generation=UInt64(0))
                     @test !Diagnostics.process_sample!(observation, prepared)
-                    @test observation.completed[] == before + 1 && !observation.busy[]
+                    @test observation.completed[] == before + 11 && !observation.busy[]
+                    # End the generation with both a borrowed worker image
+                    # and another complete image queued behind it.
+                    publish(14)
+                    _wait_for_hil_condition(() -> observation.queue.full[])
+                    publish(15)
                     @test !Diagnostics.sample!(observation, pts, Int64(0), period - 1)
                     @test observation.failed[]
                     Diagnostics.drain!(observation)
+                    @test !observation.queue.full[] && isempty(observation.queue.resources)
                     reset_pipewire_hil!(prepared)
                     @test frame_acquisition_generation(prepared) == 2
                     @test all(!source.state.pending for source in prepared.image_sources)
@@ -178,7 +224,7 @@ end
                             graph_input(graph, :uncorrected) .= 0
                             graph_input(graph, :surface) .= 0
                             step_graph!(graph)
-                            @test Diagnostics.sample!(observation, pts + 1, Int64(0), 2period)
+                            @test Diagnostics.sample!(observation, pts + 1, Int64(0), 16period)
                             image, wavefront, response = receive(2, 1)
                             @test image.identity == wavefront.identity == response.identity
                             @test all(iszero, response.wire)
@@ -196,5 +242,32 @@ end
         end
     finally
         prepared === nothing && Diagnostics.close!(observation)
+    end
+end
+
+
+@testset "optical FIFO without a reference plane" begin
+    _with_private_core() do _
+        definition = diagnostics_graph(; reference=false)
+        graph = prepare_algorithm_graph(definition)
+        # Exercise deferred polling with CPU data, independent of a GPU.
+        observation = Diagnostics.prepare(definition, graph; host=false)
+        try
+            @test length(Diagnostics.source_options(observation)) == 2
+            Diagnostics.open_queue!(observation)
+            @test isnothing(observation.queue.atmosphere)
+            graph_input(graph, :uncorrected) .= 1f-9
+            step_graph!(graph)
+            @test Diagnostics.sample!(observation, Int64(12), Int64(0), Int64(0))
+            @test !Diagnostics.sample!(observation, Int64(13), Int64(0), Diagnostics.PERIOD_NS)
+            @test observation.dropped[] == 1
+            @test Diagnostics.poll!(observation)
+            _wait_for_hil_condition(() -> observation.queue.full[])
+            @test observation.queue.received[] == 1
+            @test observation.queue.pts == 12
+            @test all(==(1f-9), observation.queue.pupil)
+        finally
+            Diagnostics.close!(observation)
+        end
     end
 end
