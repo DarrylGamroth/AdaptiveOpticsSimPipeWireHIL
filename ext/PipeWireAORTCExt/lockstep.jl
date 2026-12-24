@@ -188,7 +188,7 @@ function run_source!(
     free_running = get(options, :acquisition, "lockstep") == "free-running"
     prepared === nothing && PipeWireAORTC.InstrumentDefinition.verify_declaration(options)
     options.owner_check()
-    println("SIMULATOR_PREPARING backend=$(options.backend) graph=$(options.graph)")
+    println("SIMULATOR_PREPARING backend=$(options.backend) graph=$(options.plant.graph)")
     flush(stdout)
     state = Cursor()
     source_instance = Int64(rand(UInt64) % UInt64(typemax(Int64))) + Int64(1)
@@ -199,11 +199,13 @@ function run_source!(
     failures = Exception[]
     try
         idle_strategy = options.idle_strategy
+        # A declarative plant selects a graph by name. Only a separate graph file has a digest.
+        graph_path = get(options, :graph, nothing)
         options = merge(
             options,
             (;
-                graph_sha256 = options.graph === nothing ? nothing :
-                               PipeWireAORTC.Common.sha256_file(options.graph),
+                graph_sha256 = graph_path === nothing ? nothing :
+                               PipeWireAORTC.Common.sha256_file(graph_path),
                 configuration_sha256 = PipeWireAORTC.Common.sha256_file(
                     options.config_path
                 ),

@@ -230,6 +230,10 @@ end
                             end
                             result = C.read_json(report)
                             @test result["sequence"] == 2 && !result["running"]
+                            @test result["plant"]["graph"] == "production"
+                            @test result["graph"] === nothing
+                            @test result["graph_sha256"] === nothing
+                            @test result["configuration_sha256"] == C.sha256_file(config)
                             frames = last(received(), 2)
                             @test [id.sequence for (id, _) in frames] == [1, 2]
                             @test all(id.generation == generation for (id, _) in frames)
