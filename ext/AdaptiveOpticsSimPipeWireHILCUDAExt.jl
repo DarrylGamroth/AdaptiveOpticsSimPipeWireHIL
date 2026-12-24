@@ -22,7 +22,7 @@ function ExternalPupil._copy_exposure_frame!(
         try
             Backends._copy_prepared_device_buffer!(context, destination, image)
         finally
-            Backends._synchronize_prepared_device_execution_context_blocking!(context)
+            Backends._synchronize_context_blocking!(context)
         end
     end
     return destination

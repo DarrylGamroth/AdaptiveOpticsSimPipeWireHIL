@@ -60,5 +60,6 @@ end
     package = pkgdir(AdaptiveOpticsSimPipeWireHIL)
     coverage = Base.JLOptions().code_coverage == 0 ? String[] : ["--code-coverage=@$package"]
     script = joinpath(@__DIR__, "managed_exchange_private_core.jl")
-    @test success(`$(Base.julia_cmd()) --startup-file=no --project=$project --threads=3,0 $coverage $script`)
+    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$project --threads=3,0 $coverage $script`
+    @test success(run(ignorestatus(cmd)))
 end

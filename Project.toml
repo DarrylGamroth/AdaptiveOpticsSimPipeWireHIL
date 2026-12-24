@@ -1,6 +1,6 @@
 name = "AdaptiveOpticsSimPipeWireHIL"
 uuid = "355e2bce-7765-4934-ac1c-873e1c98ec3d"
-version = "0.6.2"
+version = "0.6.3"
 authors = ["Darryl Gamroth"]
 
 [deps]
