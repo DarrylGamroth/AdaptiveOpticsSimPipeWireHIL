@@ -500,3 +500,27 @@ end
     stage_pipewire_array!(f.owner,1,ones(Float32,2,3);identity=f.identity(1),pts=Int64(7),duration=UInt64(10))
     @test _array_write_allocation(f.source_process)==0
 end
+
+mutable struct ArrayTestDriver
+    triggers::Int
+end
+PipeWireAO.stream_state(::ArrayTestDriver) = PipeWireAO.LibPipeWire.PW_STREAM_STATE_STREAMING
+PipeWireAO.is_driving(::ArrayTestDriver) = true
+PipeWireAO.trigger_process!(stream::ArrayTestDriver) = (stream.triggers += 1)
+
+@testset "array driver suppresses overlapping cycles only when requested" begin
+    driver = ArrayTestDriver(0)
+    cycle = ArrayTransport.DriverCycle()
+    output = ArrayTransport.PreparedArrayStream(driver, nothing, nothing, false, cycle)
+    ArrayTransport._trigger_array_output!(output)
+    ArrayTransport._trigger_array_output!(output)
+    @test driver.triggers == 1
+    ArrayTransport._complete_driver_cycle!(cycle)
+    ArrayTransport._trigger_array_output!(output)
+    @test driver.triggers == 2
+
+    ordinary = ArrayTransport.PreparedArrayStream(driver, nothing, nothing, false)
+    ArrayTransport._trigger_array_output!(ordinary)
+    ArrayTransport._trigger_array_output!(ordinary)
+    @test driver.triggers == 4
+end
