@@ -1,4 +1,7 @@
 const _NO_SEQUENCE = UInt64(0)
+
+public write_hil_row_block!
+include("row_blocks.jl")
 const _INVALID_NODE_ID = typemax(UInt32)
 const _RETIRED_FRAME_LIMIT = 64
 # PipeWire's standard dummy driver has priority 200000. The lockstep HIL
@@ -440,13 +443,16 @@ function _set_frame_metadata!(
     state::ExchangeState,
     buffer::StreamBuffer,
     sequence::UInt64,
+    flags::UInt32=UInt32(0),
+    offset::UInt32=UInt32(0),
+    reference::Union{Nothing,ReferenceTimestamp}=nothing,
 )
     now = _monotonic_nanoseconds()
     record = state.exposure_record
     record.sequence == sequence || throw(PipeWireHILError(
         "wfs_frame.acquisition", "the staged acquisition record does not match the publication"))
     metadata = initialize_metadata!(buffer)
-    set_buffer_header!(buffer, BufferHeader(UInt32(0), UInt32(0), now, Int64(0), sequence))
+    set_buffer_header!(buffer, BufferHeader(flags, offset, now, Int64(0), sequence))
     record.has_optical_classification && set_optical_classification!(metadata, record.optical_classification)
     if record.trigger_state != ACQUISITION_TRIGGER_ABSENT || metadata_record(metadata,SPA.META_ELECTRICAL_TRIGGER) !== nothing
         set_trigger_classification!(metadata, record.trigger_state)
@@ -460,7 +466,7 @@ function _set_frame_metadata!(
         ),
     )
     set_exposure_timing!(metadata, ExposureTiming(;duration_nanoseconds=record.duration_nanoseconds))
-    set_reference_timestamp!(metadata,reference_timestamp_now(state.reference_clock))
+    set_reference_timestamp!(metadata, isnothing(reference) ? reference_timestamp_now(state.reference_clock) : reference)
     return now
 end
 
@@ -683,7 +689,7 @@ lockstep HIL boundary. Close it explicitly.
 mutable struct PreparedPipeWireHIL{
     Boundary,State,Configuration<:PipeWireHILConfiguration,
     ContextType<:Context,CoreType<:CoreConnection,
-    FrameStream<:Stream,FrameLoan<:Union{Nothing,StreamBuffer},CommandStream,AcquisitionSource,AppliedSource,
+    FrameStream<:Stream,FrameLoan<:Union{Nothing,StreamBuffer,_RowBlockLoan},CommandStream,AcquisitionSource,AppliedSource,
     ImageSources<:Tuple,ImageOwner,Acquisition,
 }
     boundary::Boundary
@@ -877,9 +883,15 @@ end
     prepare_pipewire_hil(boundary, configuration; frame_properties=nothing,
         frame_params=(), on_frame_param_changed=nothing,
         frame_param_buffer=nothing, on_frame_param_overflow=nothing,
-        frame_buffers=2, command_buffers=2, applied_command_node_name=nothing,
+        frame_buffers=2, row_blocks=1, command_buffers=2, applied_command_node_name=nothing,
         applied_command_buffers=2, applied_command_properties=nothing,
         image_sources=())
+
+For a borrowed UInt16 source, set `row_blocks` to the fixed number of equal
+blocks per exposure. The frame buffer then describes one block. Its wire
+rate is multiplied by this count. Each exchange invokes [`write_hil_row_block!`](@ref)
+in order and adopts one command set after the final marker. A failed
+partial exchange must be closed. The default keeps whole-frame semantics.
 
 Create and connect inactive WFS-frame source and correction-command sink nodes
 on the configured private PipeWire core. The boundary must use distinct dense
@@ -942,7 +954,7 @@ function prepare_pipewire_hil(
     configuration::PipeWireHILConfiguration,
     ; frame_properties=nothing, frame_params=(), on_frame_param_changed=nothing,
     frame_param_buffer=nothing, on_frame_param_overflow=nothing, frame_buffers=2,
-    command_buffers=2,
+    row_blocks::Int=1, command_buffers=2,
     acquisition_source=nothing,
     applied_command_node_name=nothing, applied_command_buffers=2,
     applied_command_properties=nothing,
@@ -955,10 +967,15 @@ function prepare_pipewire_hil(
     sink_buffers = _frame_buffer_count(command_buffers; field="command_buffers")
     observation_buffers = _frame_buffer_count(applied_command_buffers; field="applied_command_buffers")
     frame = _frame_exchange_buffer(hil_frame_buffer(boundary), "wfs_frame")
+    frame_loan = _readout_loan(frame_loan, frame, row_blocks)
+    frame_rate = _frame_rate(configuration.rate, frame_loan)
     command = hil_command_buffer(boundary)
     state = _prepare_exchange_state(frame, command, configuration)
     _set_exchange_reference_clock!(state,reference_clock)
     free_running = _prepare_free_running(boundary, state)
+    if frame_loan isa _RowBlockLoan && free_running !== nothing
+        throw(PipeWireHILError("row_blocks", "row delivery requires a lockstep boundary"))
+    end
     applied_contracts = applied_command_node_name === nothing ? nothing :
         _applied_command_contracts(configuration, command)
     loop = context = core = frame_stream = command_stream = applied_command_source = nothing
@@ -1030,7 +1047,7 @@ function prepare_pipewire_hil(
             :output;
             flags=common_flags | STREAM_DRIVER,
             params=(_stream_parameters(
-                _format(frame, configuration.rate, eltype(_frame_state(state).frame_transport)),
+                _format(frame, frame_rate, eltype(_frame_state(state).frame_transport)),
                 configuration.frame_schema; buffers=source_buffers,
             )..., frame_params...),
         )
@@ -1603,21 +1620,23 @@ function _step_into_camera_loan!(prepared, model_time_driver, timing, loan::Stre
     sequence = try
         data = buffer_data(loan)
         destination = _camera_loan_destination(state, data)
-        _exchange_timestamp!(timing, Val(:step_started_ns))
-        sample = AlgorithmGraphs.step_hil_frame_at!(prepared.boundary, model_time_driver, destination)
-        _exchange_timestamp!(timing, Val(:step_finished_ns))
-        sequence = sample.sequence
+        sequence = _fill_camera_loan!(prepared, model_time_driver, destination, timing)
         _require_new_frame_sequence(state, sequence)
-        _stage_exposure_record!(state, prepared.acquisition_source, sequence)
-        _stage_command_context!(prepared.state)
+        if _loan_first(model_time_driver)
+            _stage_exposure_record!(state, prepared.acquisition_source, sequence)
+            _stage_command_context!(prepared.state)
+            state.frame_ready[] = sequence
+        end
         set_chunk!(data; size=state.frame_bytes, stride=state.frame_chunk_stride)
-        _exchange_timestamp!(timing, Val(:staged_ns))
-        state.frame_ready[] = sequence
-        now = _set_frame_metadata!(state, loan, sequence)
-        _record_frame_publication!(state, sequence, now)
+        terminal = _loan_terminal(model_time_driver)
+        terminal && _exchange_timestamp!(timing, Val(:staged_ns))
+        now = _set_loan_metadata!(state, loan, sequence, model_time_driver)
+        # Command validation requires the timing identity. Leave it unarmed
+        # for intermediate releases, even if a downstream node misbehaves.
+        terminal && _record_frame_publication!(state, sequence, now)
         queue_buffer!(loan, stream)
         queued = true
-        state.frame_published[] = sequence
+        terminal && (state.frame_published[] = sequence)
         sequence
     finally
         queued || return_buffer!(loan, stream)
