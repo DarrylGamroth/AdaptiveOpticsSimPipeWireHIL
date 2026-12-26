@@ -524,3 +524,49 @@ PipeWireAO.trigger_process!(stream::ArrayTestDriver) = (stream.triggers += 1)
     ArrayTransport._trigger_array_output!(ordinary)
     @test driver.triggers == 4
 end
+
+@testset "Negotiated mapped calibration order" begin
+    api = ArrayTransport
+    row, column = NdArray.ROW_MAJOR, NdArray.COLUMN_MAJOR
+    option = PipeWireArrayStreamOptions(; node_name="mapped", media_name="calibration",
+        schema="test.matrix/1", format=NdArrayFormat(NdArray.F32_LE, (2, 3); layout=row))
+    for layouts in ((), (row, row), (:column,), (column, 1))
+        @test_throws ArgumentError api.MappedFormat(option, layouts)
+    end
+    original = Float32[1 2 3; 4 5 6]
+    for layouts in (nothing, (column,), (column, row))
+        state = api.MappedFormat(option, layouts)
+        @test isnothing(state.selected)
+        @test ndarray_schema(api._mapped_offer(state)) == option.schema
+        for layout in api._offered(state)
+            f = NdArrayFormat(NdArray.F32_LE, size(original); layout)
+            fixed = ndarray_format(f; id=SPA.PARAM_FORMAT, schema=option.schema)
+            state(nothing, SPA.PARAM_FORMAT, fixed)
+            @test isnothing(state.failure)
+            @test state.selected == f
+            generation = state.generation
+            storage = zeros(Float32, api._mapped_shape(f))
+            @test api.copy_mapped_array!(storage, f, original)
+            @test vec(storage) == (layout == row ? Float32[1, 2, 3, 4, 5, 6] : vec(original))
+            @test api._frame_chunk_stride(f) == (layout == row ? 12 : 8)
+            @test_throws DimensionMismatch api.copy_mapped_array!(storage, f, permutedims(original))
+            @test_throws DimensionMismatch api.copy_mapped_array!(permutedims(storage), f, original)
+            @test_throws ArgumentError api.copy_mapped_array!(storage, f, UInt16.(original))
+            state(nothing, SPA.PARAM_FORMAT, nothing)
+            @test isnothing(state.selected) && state.generation > generation
+        end
+    end
+    for (kind, shape, layout, schema) in (
+            (NdArray.U16_LE, (2, 3), row, option.schema),
+            (NdArray.F32_LE, (3, 2), row, option.schema),
+            (NdArray.F32_LE, (2, 3), column, option.schema),
+            (NdArray.F32_LE, (2, 3), row, "test.other/1"))
+        state = api.MappedFormat(option, nothing)
+        f = NdArrayFormat(kind, shape; layout)
+        state(nothing, SPA.PARAM_FORMAT, ndarray_format(f; id=SPA.PARAM_FORMAT, schema))
+        @test state.failure isa ArgumentError && isnothing(state.selected)
+    end
+    state = api.MappedFormat(option, (column, row))
+    state(nothing, SPA.PARAM_FORMAT, api._mapped_offer(state))
+    @test state.failure isa ArgumentError && isnothing(state.selected)
+end
