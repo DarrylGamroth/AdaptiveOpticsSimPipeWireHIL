@@ -55,3 +55,52 @@ end
     @test_throws PipeWireHILError HIL._validate_command_sequence(state, UInt64(9))
 end
 end
+
+module ReadoutPublicationTests
+using Test
+using AdaptiveOpticsSimPipeWireHIL
+using PipeWireAO
+const HIL = AdaptiveOpticsSimPipeWireHIL
+include("command_fixtures.jl")
+
+struct ReadoutFixture
+    state::HIL.ExchangeState
+    offsets::Vector{UInt32}
+    references::Vector{ReferenceTimestamp}
+    waits::Vector{Int}
+end
+
+# Substitute the native dequeue and driver wake-up only. Exercise the actual
+# readout loop and write the metadata into a borrowed SPA buffer.
+function HIL._step_and_publish_frame!(owner::ReadoutFixture, step::HIL._ReadoutStep,
+        timing, loan::StreamBuffer, idle)
+    fixture = exposure_metadata_fixture()
+    GC.@preserve fixture begin
+        sequence = owner.state.exposure_record.sequence
+        @test step.sequence == (isempty(owner.offsets) ? 0 : sequence)
+        HIL._set_loan_metadata!(owner.state, fixture.buffer, sequence, step)
+        header = buffer_header(fixture.buffer)
+        @test header.sequence == sequence
+        @test header.flags == (length(owner.offsets) == 3 ? SPA.META_HEADER_FLAG_MARKER : 0)
+        push!(owner.offsets, header.offset)
+        push!(owner.references, reference_timestamp(metadata_records(fixture.buffer)))
+        return sequence
+    end
+end
+
+function HIL._await_driver_cycle!(owner::ReadoutFixture, idle)
+    push!(owner.waits, length(owner.offsets))
+end
+
+@testset "one exposure spans four driver cycles" begin
+    frame = zeros(UInt16, 64, 512)
+    state = HIL.ExchangeState(frame, zeros(Float32, 2), UInt64(10), :uint16)
+    state.exposure_record = PipeWireExposureRecord(7, 10, ACQUISITION_TRIGGER_ABSENT)
+    owner = ReadoutFixture(state, UInt32[], ReferenceTimestamp[], Int[])
+    loan = HIL._readout_loan(StreamBuffer(), frame, 4)
+    @test HIL._step_and_publish_frame!(owner, Val(:test), nothing, loan, nothing) == 7
+    @test owner.offsets == [0, 64, 128, 192]
+    @test owner.waits == [1, 2, 3]
+    @test length(owner.references) == 4 && allequal(owner.references)
+end
+end
