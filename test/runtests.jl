@@ -20,6 +20,7 @@ using Test
     include("source_channels.jl")
     include("exchange_wait.jl")
     include("driver_cycle.jl")
+    include("row_blocks.jl")
     include("transport.jl")
     include("lifecycle.jl")
     include("multi_command.jl")
