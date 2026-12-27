@@ -15,8 +15,8 @@
         environment = Dict(
             "XDG_RUNTIME_DIR" => runtime, "PIPEWIREAO_RUNTIME_DIR" => runtime,
             "PIPEWIREAO_CONFIG_DIR" => configuration_directory,
-            "PIPEWIREAO_MODULE_DIR" => joinpath(native_libdir, "pipewire-ao-0.3"),
-            "PIPEWIREAO_SPA_PLUGIN_DIR" => joinpath(native_libdir, "spa-ao-0.2"),
+            "PIPEWIREAO_MODULE_DIR" => joinpath(native_libdir, "pipewire-ao-5.0"),
+            "PIPEWIREAO_SPA_PLUGIN_DIR" => joinpath(native_libdir, "spa-ao-5.0"),
             "PIPEWIREAO_DEBUG" => "0",
             "LD_LIBRARY_PATH" => native_libdir * ":" * get(ENV, "LD_LIBRARY_PATH", ""))
         log = open(joinpath(temporary, "core.log"), "w+")

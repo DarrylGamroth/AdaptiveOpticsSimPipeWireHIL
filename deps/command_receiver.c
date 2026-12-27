@@ -35,7 +35,7 @@ struct receiver {
     _Atomic bool busy;
     _Atomic bool failed;
     bool exposure_duration_required;
-    uint32_t bytes;
+    uint64_t bytes;
     uint32_t n_requirements;
     struct spa_meta_requirement requirements[5];
     uint8_t values[];
@@ -68,8 +68,8 @@ static bool read_command(const struct receiver *sink, struct spa_buffer *buffer,
     const struct spa_meta *hm = spa_buffer_find_meta(buffer, SPA_META_Header);
     if (hm == NULL || payload->data == NULL || chunk == NULL || chunk->offset != 0 ||
         chunk->size != sink->bytes || chunk->size > payload->maxsize || chunk->flags != 0 ||
-        (chunk->stride != 0 && chunk->stride != (int32_t) sizeof(float) &&
-         (uint32_t) chunk->stride != sink->bytes))
+        (chunk->stride != 0 && chunk->stride != (int64_t) sizeof(float) &&
+         (uint64_t) chunk->stride != sink->bytes))
         return false;
 
     const struct spa_meta_header *header = hm->data;
@@ -154,9 +154,14 @@ static const struct pw_stream_events events = {
 
 struct receiver *hil_command_receiver_new(struct pw_core *core, const char *name,
         struct pw_properties *properties, const struct spa_pod **params,
-        uint32_t n_params, uint32_t bytes, bool active,
+        uint32_t n_params, uint64_t bytes, bool active,
         const struct spa_meta_requirement *requirements, uint32_t n_requirements)
 {
+    if (bytes > PTRDIFF_MAX - sizeof(struct receiver)) {
+        pw_properties_free(properties);
+        errno = EOVERFLOW;
+        return NULL;
+    }
     struct receiver *sink = calloc(1, sizeof(*sink) + bytes);
     if (sink == NULL) {
         pw_properties_free(properties);

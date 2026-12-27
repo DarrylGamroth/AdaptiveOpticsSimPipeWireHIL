@@ -23,7 +23,7 @@ end
 function sensor_native_buffer(count; requirements = ())
     native = PipeWireAO.LibPipeWire
     memory = zeros(UInt8, 4count)
-    chunk = Ref(native.spa_chunk(UInt32(0), UInt32(length(memory)), Int32(4), UInt32(0)))
+    chunk = Ref(native.spa_chunk(UInt64(0), UInt64(length(memory)), Int64(4), Int32(0), UInt32(0)))
     records = MetadataSnapshot((MetadataRequirement(SPA.META_HEADER), requirements...))
     metadata = records.descriptors
     data = Ref(

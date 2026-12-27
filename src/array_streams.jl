@@ -28,7 +28,7 @@ function PipeWireArrayStreamOptions(; node_name, media_name, schema, format::NdA
     format.layout == NdArray.ROW_MAJOR || throw(ArgumentError("array streams require row-major layout"))
     _array_element_type(Val(format.element_type))
     Base.ENDIAN_BOM == 0x04030201 || throw(ArgumentError("array streams require a little-endian host"))
-    payload_size(format) <= typemax(Int32) || throw(ArgumentError("array payload exceeds SPA buffer-size range"))
+    payload_size(format) <= typemax(Int64) || throw(ArgumentError("array payload exceeds SPA buffer-size range"))
     descriptions = properties isa NamedTuple ? pairs(properties) : pairs(Dict(properties))
     extra = Tuple(String(key) => String(value) for (key, value) in descriptions)
     reserved = _stream_properties("array"; driver=true)

@@ -42,7 +42,7 @@ function _CommandReceiver(core::CoreConnection, option::PipeWireArrayStreamOptio
         native_properties = PipeWireAO._owned_native_properties(properties)
         receiver = GC.@preserve requirements params pointers ccall(
             (:hil_command_receiver_new, _COMMAND_RECEIVER_LIBRARY), Ptr{Cvoid},
-            (Ptr{Cvoid}, Cstring, Ptr{Cvoid}, Ptr{Ptr{Cvoid}}, UInt32, UInt32, Cuchar,
+            (Ptr{Cvoid}, Cstring, Ptr{Cvoid}, Ptr{Ptr{Cvoid}}, UInt32, UInt64, Cuchar,
                 Ptr{PipeWireAO.LibPipeWire.spa_meta_requirement}, UInt32),
             core_handle, option.node_name, native_properties,
             pointer(pointers), length(pointers), payload_size(option.format), active,

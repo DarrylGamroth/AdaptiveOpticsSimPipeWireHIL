@@ -8,7 +8,7 @@ mktempdir(@__DIR__) do directory
     libdir = dirname(PipeWireAO_jll.libpipewire_ao_path)
     includes = joinpath(prefix, "include")
     run(`$compiler -std=gnu11 -O3 -fPIC -shared
-        -I$(joinpath(includes, "pipewire-ao-0.3")) -I$(joinpath(includes, "spa-ao-0.2"))
-        $(joinpath(@__DIR__, "command_receiver.c")) -L$libdir -lpipewire-ao-0.3 -o $output`)
+        -I$(joinpath(includes, "pipewire-ao-5.0")) -I$(joinpath(includes, "spa-ao-5.0"))
+        $(joinpath(@__DIR__, "command_receiver.c")) -L$libdir -lpipewire-ao-5.0 -o $output`)
     mv(output, library; force = true)
 end
