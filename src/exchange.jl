@@ -192,7 +192,7 @@ mutable struct ExchangeState{Frame<:Union{Array{Float32},Array{UInt16}},Command<
     frame_transport::Vector{Element}
     command::Command
     frame_bytes::Int
-    frame_chunk_stride::Int32
+    frame_chunk_stride::Int64
     command_bytes::Int
     command_scale::Float32
     frame_ready::Atomic{UInt64}
@@ -217,12 +217,12 @@ function _frame_chunk_stride(format::NdArrayFormat{N}) where {N}
     # Use the packed extent of the innermost storage axis.
     element_bytes = payload_size(format) ÷ prod(Int, format.shape)
     axis = format.layout == NdArray.ROW_MAJOR ? N : 1
-    stride = Int(format.shape[axis]) * element_bytes
-    stride <= typemax(Int32) || throw(PipeWireHILError(
+    stride = Base.checked_mul(Int64(format.shape[axis]), Int64(element_bytes))
+    stride <= typemax(Int64) || throw(PipeWireHILError(
         "wfs_frame",
-        "packed frame chunk stride does not fit Int32",
+        "packed frame chunk stride does not fit Int64",
     ))
-    return Int32(stride)
+    return Int64(stride)
 end
 
 function ExchangeState(

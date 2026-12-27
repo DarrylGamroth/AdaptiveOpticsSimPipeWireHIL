@@ -28,7 +28,7 @@ function PipeWireArrayStreamOptions(; node_name, media_name, schema, format::NdA
     format.layout == NdArray.ROW_MAJOR || throw(ArgumentError("array streams require row-major layout"))
     _array_element_type(Val(format.element_type))
     Base.ENDIAN_BOM == 0x04030201 || throw(ArgumentError("array streams require a little-endian host"))
-    payload_size(format) <= typemax(Int32) || throw(ArgumentError("array payload exceeds SPA buffer-size range"))
+    payload_size(format) <= typemax(Int64) || throw(ArgumentError("array payload exceeds SPA buffer-size range"))
     descriptions = properties isa NamedTuple ? pairs(properties) : pairs(Dict(properties))
     extra = Tuple(String(key) => String(value) for (key, value) in descriptions)
     reserved = _stream_properties("array"; driver=true)
@@ -310,7 +310,11 @@ struct PreparedArrayStream{S,O,T}
     state::T
     options::O
     input::Bool
+    cycle::Union{Nothing,DriverCycle}
 end
+PreparedArrayStream(stream, state, options, input) =
+    PreparedArrayStream(stream, state, options, input, nothing)
+
 mutable struct PipeWireArrayStreams{L,C,K,S}
     loop::L
     context::C
@@ -337,7 +341,9 @@ Drive each streaming output that PipeWire currently elected as a driver.
 Connected camera outputs can share one driver even when their samples arrive
 independently. Triggering only the stream whose sample was staged can leave a
 non-driving camera pending indefinitely. Unstaged source callbacks publish no
-sample; this operation does not create frames or change acquisition identity.
+sample. This operation does not create frames or change acquisition identity.
+With `serialize_cycles=true`, a driver with an outstanding cycle is skipped.
+Call again while waiting for the expected receipt. No trigger is queued.
 """
 function PipeWireAO.trigger_process!(owner::PipeWireArrayStreams)
     _array_open(owner)
@@ -350,17 +356,29 @@ end
 function _trigger_array_output!(prepared)
     prepared.input && return nothing
     stream = prepared.stream
-    stream_state(stream) == PipeWireAO.LibPipeWire.PW_STREAM_STATE_STREAMING &&
-        is_driving(stream) && trigger_process!(stream)
+    stream_state(stream) == PipeWireAO.LibPipeWire.PW_STREAM_STATE_STREAMING || return nothing
+    is_driving(stream) || return nothing
+    if prepared.cycle === nothing
+        trigger_process!(stream)
+    else
+        _issue_driver_cycle!(prepared.cycle) do
+            trigger_process!(stream)
+        end
+    end
     return nothing
 end
 
 """
-    with_array_streams(f, options::Tuple; remote, input::Tuple, active=true, synchronous_command=false)
+    with_array_streams(f, options::Tuple; remote, input::Tuple, active=true,
+                       synchronous_command=false, serialize_cycles=false)
 
 Open complete-array streams on one shared loop and call `f(owner)`.
 Pass `active=false` to prepare registered streams for later activation.
 `input[i]` selects a sink; output streams are explicitly triggered drivers.
+Use `serialize_cycles=true` when repeatedly driving an array graph until a
+command arrives. Each elected driver must report native cycle completion
+before another trigger can be issued through the owner. The caller remains
+responsible for the receipt deadline and closing a stalled owner.
 With `synchronous_command=true`, the first stream is a Float32 command-vector
 input processed by a native synchronous callback. Camera output streams retain
 their independent arrival and trigger semantics.
@@ -368,7 +386,7 @@ A nonempty explicit remote is required. This function never creates links.
 It closes streams, connection, context and loop even when `f` throws.
 """
 function with_array_streams(f, options::Tuple; remote, input::Tuple, active::Bool=true,
-        synchronous_command::Bool=false)
+        synchronous_command::Bool=false, serialize_cycles::Bool=false)
     remote_name = _nonempty_string(remote, "array.remote")
     length(input) == length(options) > 0 && all(x -> x isa Bool, input) ||
         throw(ArgumentError("input must contain one Bool per array stream"))
@@ -404,8 +422,10 @@ function with_array_streams(f, options::Tuple; remote, input::Tuple, active::Boo
             stride = sizeof(element) * Int(last(option.format.shape))
             process = ArrayStreamProcess(state, StreamBuffer(), isinput, stride,
                 option.metadata, option.reference_clock)
-            stream = Stream(core, option.node_name; properties, on_process=process)
-            push!(streams, PreparedArrayStream(stream, state, option, isinput))
+            cycle = serialize_cycles && !isinput ? DriverCycle() : nothing
+            on_trigger_done = isnothing(cycle) ? nothing : FrameTriggerDone(cycle)
+            stream = Stream(core, option.node_name; properties, on_process=process, on_trigger_done)
+            push!(streams, PreparedArrayStream(stream, state, option, isinput, cycle))
             precompile(process, (typeof(stream),))
             flags = STREAM_MAP_BUFFERS | STREAM_DONT_RECONNECT | STREAM_NO_CONVERT
             active || (flags |= STREAM_INACTIVE)

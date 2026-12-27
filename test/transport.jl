@@ -7,7 +7,7 @@ const HILTransport = AdaptiveOpticsSimPipeWireHIL
         parameters = HILTransport._stream_parameters(format, "test.detector/1"; buffers=count)
         object = pod_value(SPA.Parameter, parameters[2]).object
         @test pod_value(Int32, object[native.SPA_PARAM_BUFFERS_buffers].value) == count
-        @test pod_value(Int32, object[native.SPA_PARAM_BUFFERS_size].value) == 12
+        @test pod_value(Int64, object[native.SPA_PARAM_BUFFERS_size].value) == 12
         @test length(parameters) == 6
     end
     default = pod_value(SPA.Parameter, HILTransport._stream_parameters(format, "test.detector/1")[2]).object
@@ -23,7 +23,7 @@ end
 
 function transport_plane_fixture(storage)
     native = PipeWireAO.LibPipeWire
-    chunk = Ref(native.spa_chunk(UInt32(0), UInt32(0), Int32(0), UInt32(0)))
+    chunk = Ref(native.spa_chunk(UInt64(0), UInt64(0), Int64(0), Int32(0), UInt32(0)))
     planes = native.spa_data[native.spa_data(
         UInt32(native.SPA_DATA_MemPtr), UInt32(0), Int64(-1), UInt32(0),
         UInt32(sizeof(storage)), Ptr{Cvoid}(pointer(storage)),
@@ -84,7 +84,7 @@ end
         set_chunk!(data; size=state.command_bytes - 1)
         @test_throws PipeWireHILError HILTransport._command_values(state, data)
         fixture.chunk[] = PipeWireAO.LibPipeWire.spa_chunk(
-            UInt32(12), UInt32(state.command_bytes), Int32(4), UInt32(0),
+            UInt64(12), UInt64(state.command_bytes), Int64(4), Int32(0), UInt32(0),
         )
         @test_throws PipeWireHILError HILTransport._command_values(state, data)
     end
@@ -125,12 +125,12 @@ end
         (NdArray.COLUMN_MAJOR, (2, 3, 4), 4),
     )
         format = NdArrayFormat(NdArray.U16_LE, shape; layout)
-        @test HILTransport._frame_chunk_stride(format) === Int32(stride)
+        @test HILTransport._frame_chunk_stride(format) === Int64(stride)
     end
-    oversized_row = NdArrayFormat(NdArray.U16_LE, (1, typemax(Int32)); layout=NdArray.ROW_MAJOR)
-    oversized_column = NdArrayFormat(NdArray.U16_LE, (typemax(Int32), 1); layout=NdArray.COLUMN_MAJOR)
-    @test_throws PipeWireHILError HILTransport._frame_chunk_stride(oversized_row)
-    @test_throws PipeWireHILError HILTransport._frame_chunk_stride(oversized_column)
+    wide_row = NdArrayFormat(NdArray.U16_LE, (1, typemax(Int32)); layout=NdArray.ROW_MAJOR)
+    wide_column = NdArrayFormat(NdArray.U16_LE, (typemax(Int32), 1); layout=NdArray.COLUMN_MAJOR)
+    @test HILTransport._frame_chunk_stride(wide_row) === 2 * Int64(typemax(Int32))
+    @test HILTransport._frame_chunk_stride(wide_column) === 2 * Int64(typemax(Int32))
 end
 
 @testset "Float32 and UInt16 frame encoding" begin

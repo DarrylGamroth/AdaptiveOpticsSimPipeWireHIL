@@ -1,5 +1,6 @@
 # Uses the existing isolated daemon fixture; never connects to the desktop core.
 function _test_array_live_delivery(remote)
+    _test_mapped_source_lifetime(remote)
     _test_array_unlinked_live_delivery(remote)
     for properties_capacity in (1,)
         @testset "standalone arrays properties=$properties_capacity" begin
@@ -269,5 +270,31 @@ function _test_array_unlinked_live_delivery(remote)
         @test retained[].closed
         @test all(item -> !isopen(item.stream), retained[].streams)
         @test all(resource -> !isopen(resource), (retained[].core, retained[].context, retained[].loop))
+    end
+end
+
+function _test_mapped_source_lifetime(remote)
+    @testset "Unlinked mapped output and lifetime" begin
+        api = AdaptiveOpticsSimPipeWireHIL
+        option(metadata=()) = PipeWireArrayStreamOptions(;
+            node_name="mapped-source", media_name="mapped-source", schema="test.mapped/1",
+            format=NdArrayFormat(NdArray.U16_LE, (3, 5); layout=NdArray.ROW_MAJOR), metadata)
+        @test_throws ArgumentError api.with_mapped_array_source(identity,
+            option(TEST_ARRAY_SENSOR_METADATA); remote)
+        closed = api.with_mapped_array_source(option(); remote) do source
+            @test_throws ArgumentError api.publish_mapped_array!(identity, source;
+                sequence=UInt64(0))
+            published = api.publish_mapped_array!(source; sequence=UInt64(1)) do _
+                error("an unlinked output must not lend storage")
+            end
+            @test !published
+            state = api.mapped_array_status(source)
+            @test iszero(state.published) && iszero(state.returned) && iszero(state.sequence)
+            @test state.unavailable == 1
+            source
+        end
+        @test_throws InvalidStateException api.mapped_array_status(closed)
+        @test_throws InvalidStateException api.publish_mapped_array!(identity, closed;
+            sequence=UInt64(1))
     end
 end

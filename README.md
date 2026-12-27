@@ -30,6 +30,48 @@ Managed simulations support PipeWireAORTC 0.9 and 0.10. A plant can extend
 additional metadata before a command port connects. The exchange owner can
 retrieve the original plant with `AdaptiveOpticsSimPipeWireHIL.hil_boundary(prepared)`.
 
+## Publishing a large calibration
+
+Use `AdaptiveOpticsSimPipeWireHIL.with_mapped_array_source(option; remote)`
+with a do-block for an occasional header-only parameter output on a graph
+with an existing driver. After linking, check `mapped_array_status(source)`.
+The qualified `publish_mapped_array!(source; sequence, pts)` do-block gets
+one writable shared MemFd loan. For a logical matrix with shape `(m, n)`,
+write element `(i, j)` to `storage[j, i]` to produce row-major wire order.
+
+To let a receiver choose either order, pass an explicit tuple of layouts.
+PipeWire negotiates a single fixed layout for the stream. The source
+keeps the element type, logical shape, schema and declared rate fixed.
+The first layout is preferred. The two-argument callback receives the
+actual format of that loan, including on a square matrix.
+
+```julia
+import AdaptiveOpticsSimPipeWireHIL as HIL
+using PipeWireAO
+
+layouts = (NdArray.COLUMN_MAJOR, NdArray.ROW_MAJOR)
+HIL.with_mapped_array_source(option; remote, layouts) do source
+    # The session owner links the source and waits for streaming.
+    HIL.publish_mapped_array!(source; sequence=UInt64(1)) do storage, format
+        HIL.copy_mapped_array!(storage, format, coefficients)
+    end
+end
+```
+
+With column-major storage the helper copies a dense Julia array directly.
+For row-major it permutes axes into the shared loan. A producer computing
+directly into the loan can fill it in the selected order itself.
+Read `mapped_array_status(source).layout` to observe the negotiated
+layout. A missing format makes the loan unavailable. A new format or pool
+revocation invalidates any outstanding fill. Omitting `layouts` preserves
+the single-argument callback.
+
+Fill the whole buffer and return `true` to queue it. The view expires when
+the block exits. Returning `false` cancels publication. A missing loan or
+pool revocation also returns `false` without advancing the sequence. Wait
+for receiver acknowledgement before issuing the next calibration. Queue
+success alone cannot establish graph adoption.
+
 ## Run a simulation
 
 - **Lockstep.** The simulator publishes one WFS frame, collects all matching

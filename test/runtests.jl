@@ -37,6 +37,7 @@ include("live_free_running_private_core.jl")
 include("live_command_receiver.jl")
 
 include("live_calibration_private_core.jl")
+include("live_mapped_array_private_core.jl")
 include("live_named_calibration_private_core.jl")
 
 @testset "Standalone CPU simulation" begin
