@@ -101,6 +101,29 @@ needed, `pacing_period_ns` to limit the run and set its wall cadence.
 Optical startup prepares the model and buffers. The first
 live inputs produce the first camera exposures.
 
+### Deliver a lockstep exposure in row blocks
+
+The low-level borrowed UInt16 boundary accepts
+`prepare_pipewire_hil(boundary, configuration; row_blocks=N)`.
+Keep the configuration rate at exposures per second. Supply one
+block as the frame buffer, with dimensions (rows, columns). The source
+negotiates N times the base rate. The command rate stays unchanged.
+
+Implement `AdaptiveOpticsSimPipeWireHIL.write_hil_row_block!(boundary,
+driver, destination, offset, terminal)`. Fill the borrowed (columns, rows)
+destination, return the same positive UInt64 sequence for all N calls
+and advance model time once. Offset counts rows in release order,
+starting at zero. The source supplies one acquisition identity, exposure
+record and reference timestamp. Each block has its own publication time.
+Only the last carries the terminal marker.
+
+Connect a FIFO row-block consumer that publishes once on completion.
+The exchange owner triggers one native cycle per release. Command timing
+starts at the last publication. If publication fails partway through an
+exposure, close the exchange before reusing its storage. This interface
+does not pace a detector or enable multiple outstanding exposures.
+The default `row_blocks=1` keeps the existing whole-frame boundary.
+
 ### Lab exposures in a running session
 
 A managed lockstep plant with applied-command observation and a declared

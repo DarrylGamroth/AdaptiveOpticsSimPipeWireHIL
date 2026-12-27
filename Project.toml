@@ -1,6 +1,6 @@
 name = "AdaptiveOpticsSimPipeWireHIL"
 uuid = "355e2bce-7765-4934-ac1c-873e1c98ec3d"
-version = "0.6.3"
+version = "0.6.6"
 authors = ["Darryl Gamroth"]
 
 [deps]
@@ -24,7 +24,7 @@ AdaptiveOpticsSimPipeWireHILCUDAExt = "CUDA"
 PipeWireAORTCExt = ["PipeWireAORTC", "ThreadPinning"]
 
 [compat]
-AdaptiveOpticsSim = "0.4.2"
+AdaptiveOpticsSim = "0.4.2, 0.5, 0.6"
 Agent = "0.4.1"
 Aqua = "0.8"
 Clocks = "0.4"
@@ -33,7 +33,7 @@ FITSIO = "0.17"
 JSON = "1"
 PipeWireAO = "0.10"
 PipeWireAO_jll = "5"
-PipeWireAORTC = "0.9, 0.10"
+PipeWireAORTC = "0.10.4"
 Profile = "1"
 Proper = "0.4"
 SHA = "0.7, 1"
