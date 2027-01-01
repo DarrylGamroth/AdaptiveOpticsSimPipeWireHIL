@@ -36,19 +36,19 @@ function _issue_driver_cycle!(issue!::F, cycle::DriverCycle) where {F}
 end
 
 _command_expired(::Nothing) = false
-_command_expired(deadline_ns::UInt64) = time_ns() >= deadline_ns
+_command_expired(deadline_ns::UInt64) = _host_tick() >= deadline_ns
 
 function _await_driver_cycle!(check!::F, cycle::DriverCycle, timeout_ns::UInt64,
                               idle_strategy=SimRunner.current_strategy(), deadline_ns=nothing) where {F}
-    start = time_ns()
+    start = _host_tick()
     check_at = start
     while cycle.pending && cycle.completed[] == cycle.epoch
         _command_expired(deadline_ns) && return false
-        if time_ns() >= check_at
+        if _host_tick() >= check_at
             check!()
-            check_at = time_ns() + UInt64(1_000_000)
+            check_at = _host_tick() + UInt64(1_000_000)
         end
-        time_ns() - start <= timeout_ns || throw(PipeWireHILError(
+        _host_tick() - start <= timeout_ns || throw(PipeWireHILError(
             "wfs_frame.cycle", "native driver cycle did not complete before the development timeout",
         ))
         SimRunner.idle!(idle_strategy)
@@ -77,7 +77,7 @@ end
     PipeWireFrameCommandTiming
 
 One completed source-publication-to-command-receipt observation for a WFS
-frame sequence. All timestamps use Julia's monotonic `time_ns()` clock. The
+frame sequence. All timestamps use the exchange's monotonic timing clock. The
 observation begins at the frame Header PTS and ends when the command callback
 receives the corresponding command buffer.
 """
@@ -112,7 +112,7 @@ end
     PipeWireExchangeTiming()
 
 Reusable owner-thread phase timestamps for `exchange_frame!(...; timing)`.
-All fields are `UInt64`; timestamps use host-monotonic `time_ns()`. `ready_ns`
+All fields are `UInt64`. Phase timestamps use `Clocks.SystemNanoClock()`. `ready_ns`
 follows the initial driver checks, `step_finished_ns` includes the completed
 AOS step and host frame copy, `staged_ns` follows exposure and transport staging,
 and `adoption_started_ns` follows publication, matching command receipt and the
@@ -139,7 +139,7 @@ PipeWireExchangeTiming() = PipeWireExchangeTiming(0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 @inline _exchange_timestamp!(::Nothing, ::Val) = nothing
 @inline function _exchange_timestamp!(timing::PipeWireExchangeTiming, ::Val{Field}) where {Field}
-    setfield!(timing, Field, time_ns())
+    setfield!(timing, Field, _host_tick())
     return nothing
 end
 
@@ -187,7 +187,7 @@ function _remember_retired_frame!(history::RetiredFrames, record::PipeWireExposu
     return nothing
 end
 
-mutable struct ExchangeState{Frame<:Union{Array{Float32},Array{UInt16}},Command<:Array{Float32},Element<:Union{Float32,UInt16}}
+mutable struct ExchangeState{Frame<:Union{Array{Float32},Array{UInt16}},Command<:Array{Float32},Element<:Union{Float32,UInt16},Clock<:Clocks.AbstractNanoClock}
     frame::Frame
     frame_transport::Vector{Element}
     command::Command
@@ -211,6 +211,8 @@ mutable struct ExchangeState{Frame<:Union{Array{Float32},Array{UInt16}},Command<
     exposure_duration_ns::UInt64
     exposure_record::PipeWireExposureRecord
     reference_clock::MetadataClock
+    const timing_clock::Clock
+    frame_trace::Union{Nothing,_FrameTrace}
 end
 
 function _frame_chunk_stride(format::NdArrayFormat{N}) where {N}
@@ -234,6 +236,7 @@ function ExchangeState(
     frame_transport=nothing,
     retired_frames::RetiredFrames=RetiredFrames(),
     reference_clock::MetadataClock=METADATA_CLOCK_REALTIME,
+    timing_clock::Clocks.AbstractNanoClock=Clocks.SystemNanoClock(),
 ) where {Frame<:Union{Array{Float32},Array{UInt16}},Command<:Array{Float32}}
     element = if frame_encoding === :float32
         Float32
@@ -273,6 +276,8 @@ function ExchangeState(
         exposure_duration_ns,
         PipeWireExposureRecord(0, exposure_duration_ns),
         reference_clock,
+        timing_clock,
+        nothing,
     )
 end
 
@@ -285,16 +290,18 @@ _command_states(states::NamedTuple) = values(states)
 _command_streams(streams::NamedTuple) = values(streams)
 _command_streams(stream) = (stream,) # deterministic cleanup also supports test resources
 
-function _prepare_exchange_state(frame, command::Array{Float32}, configuration)
+function _prepare_exchange_state(frame, command::Array{Float32}, configuration,
+    timing_clock::Clocks.AbstractNanoClock=Clocks.SystemNanoClock())
     configuration.command_node_name isa AbstractString || throw(PipeWireHILError(
         "correction_command", "a single command buffer requires scalar command configuration"))
     Base.mightalias(frame, command) && throw(PipeWireHILError(
         "correction_command", "must not alias the WFS frame buffer"))
     return ExchangeState(frame, command, configuration.exposure_duration_ns,
-        configuration.frame_encoding, configuration.command_scale)
+        configuration.frame_encoding, configuration.command_scale; timing_clock)
 end
 
-function _prepare_exchange_state(frame, commands::NamedTuple{Keys}, configuration) where {Keys}
+function _prepare_exchange_state(frame, commands::NamedTuple{Keys}, configuration,
+    timing_clock::Clocks.AbstractNanoClock=Clocks.SystemNanoClock()) where {Keys}
     configuration.command_node_name isa NamedTuple &&
         Set(keys(configuration.command_node_name)) == Set(Keys) || throw(PipeWireHILError(
         "correction_command", "command configuration must name every boundary command port"))
@@ -310,11 +317,11 @@ function _prepare_exchange_state(frame, commands::NamedTuple{Keys}, configuratio
             throw(PipeWireHILError("correction_command", "command buffers must not alias"))
     end
     source = ExchangeState(frame, commands[first(Keys)], configuration.exposure_duration_ns,
-        configuration.frame_encoding, configuration.command_scale[first(Keys)])
+        configuration.frame_encoding, configuration.command_scale[first(Keys)]; timing_clock)
     states = NamedTuple{Keys}(map(Keys) do key
         key === first(Keys) ? source : ExchangeState(frame, commands[key], configuration.exposure_duration_ns,
             configuration.frame_encoding, configuration.command_scale[key];
-            frame_transport=source.frame_transport, retired_frames=source.retired_frames)
+            frame_transport=source.frame_transport, retired_frames=source.retired_frames, timing_clock)
     end)
     for state in values(states)
         state.frame_ready = source.frame_ready
@@ -325,7 +332,8 @@ function _prepare_exchange_state(frame, commands::NamedTuple{Keys}, configuratio
     return states
 end
 
-_prepare_exchange_state(frame, command, configuration) = throw(PipeWireHILError(
+_prepare_exchange_state(frame, command, configuration,
+    timing_clock::Clocks.AbstractNanoClock=Clocks.SystemNanoClock()) = throw(PipeWireHILError(
     "correction_command", "requires a dense host Array{Float32} or a named set of dense host Array{Float32} buffers"))
 
 function _stage_command_context!(states)
@@ -338,7 +346,11 @@ function _stage_command_context!(states)
     return nothing
 end
 
-@inline _monotonic_nanoseconds() = Int64(time_ns() & UInt64(typemax(Int64)))
+# Preserve the existing nonnegative Header PTS and unsigned deadline domains.
+@inline _host_tick() = reinterpret(UInt64, Clocks.time_nanos(Clocks.SystemNanoClock()))
+@inline _monotonic_nanoseconds(clock::Clocks.AbstractNanoClock) =
+    Clocks.time_nanos(clock) & typemax(Int64)
+@inline _timing_tick(state) = UInt64(_monotonic_nanoseconds(state.timing_clock))
 
 function _record_frame_publication!(
     state::ExchangeState,
@@ -447,7 +459,7 @@ function _set_frame_metadata!(
     offset::UInt32=UInt32(0),
     reference::Union{Nothing,ReferenceTimestamp}=nothing,
 )
-    now = _monotonic_nanoseconds()
+    now = _monotonic_nanoseconds(state.timing_clock)
     record = state.exposure_record
     record.sequence == sequence || throw(PipeWireHILError(
         "wfs_frame.acquisition", "the staged acquisition record does not match the publication"))
@@ -663,7 +675,7 @@ function (process::CommandProcess)(stream)
         identity = acquisition_identity(acquisition)
         identity === nothing && throw(PipeWireHILError("correction_command.acquisition", "received command lacks physical identity"))
         sequence = identity.sequence
-        command_received_nanoseconds = _monotonic_nanoseconds()
+        command_received_nanoseconds = _monotonic_nanoseconds(state.timing_clock)
         _receive_command!(
             state,
             _command_values(state, data, chunk),
@@ -852,13 +864,13 @@ function _wait_for_node(
     timeout_ns::UInt64,
     field::String,
 )
-    start = time_ns()
+    start = _host_tick()
     while true
         id = _with_loop_access(prepared) do
             node_id(stream)
         end
         id != _INVALID_NODE_ID && return id
-        time_ns() - start <= timeout_ns || throw(PipeWireHILError(
+        _host_tick() - start <= timeout_ns || throw(PipeWireHILError(
             field,
             "PipeWire node did not become inspectable before the development timeout",
         ))
@@ -948,6 +960,13 @@ at preparation, before the first frame. `applied_command_buffers` is in `2:64`.
 `applied_command_properties` adds owner-defined stream properties, such as
 `node.group` and `node.loop.name`, before connection. It cannot override the
 transport's existing properties, including `node.name` and `media.schema`.
+By default, a matching SDK records every WFS-to-command duration in HdrHistogram.
+Use `trace_frames=true` to arm the detailed waterfall for Trace subscribers, or `profile=false`
+to disable both. The trace default follows PIPEWIREAO_TRACE_FRAMES, falling
+back to PIPEWIREAO_TRACE_STAGES.
+The monotonic `timing_clock` supplies WFS availability, Header PTS and command
+receipt across all ports. Use a shared, positive, advancing nanosecond clock.
+Timeouts and owner phase diagnostics always use the host system clock.
 """
 function prepare_pipewire_hil(
     boundary,
@@ -955,6 +974,10 @@ function prepare_pipewire_hil(
     ; frame_properties=nothing, frame_params=(), on_frame_param_changed=nothing,
     frame_param_buffer=nothing, on_frame_param_overflow=nothing, frame_buffers=2,
     row_blocks::Int=1, command_buffers=2,
+    profile::Bool=_supports_latency(),
+    timing_clock::Clocks.AbstractNanoClock=Clocks.SystemNanoClock(),
+    trace_frames::Bool=get(ENV, "PIPEWIREAO_TRACE_FRAMES",
+        get(ENV, "PIPEWIREAO_TRACE_STAGES", "0")) == "1",
     acquisition_source=nothing,
     applied_command_node_name=nothing, applied_command_buffers=2,
     applied_command_properties=nothing,
@@ -970,7 +993,7 @@ function prepare_pipewire_hil(
     frame_loan = _readout_loan(frame_loan, frame, row_blocks)
     frame_rate = _frame_rate(configuration.rate, frame_loan)
     command = hil_command_buffer(boundary)
-    state = _prepare_exchange_state(frame, command, configuration)
+    state = _prepare_exchange_state(frame, command, configuration, timing_clock)
     _set_exchange_reference_clock!(state,reference_clock)
     free_running = _prepare_free_running(boundary, state)
     if frame_loan isa _RowBlockLoan && free_running !== nothing
@@ -1009,6 +1032,12 @@ function prepare_pipewire_hil(
             param_buffer=frame_param_buffer,
             on_param_overflow=on_frame_param_overflow,
         )
+        trace = profile ? _open_frame_trace(configuration; monitor=true, detailed=trace_frames) : nothing
+        if trace !== nothing
+            _supports_latency() || throw(ArgumentError("latency monitoring requires a matching PipeWireAO SDK"))
+            _attach_latency!(frame_stream, trace.latency)
+            trace_frames && PipeWireAO.set_profile_buffer!(frame_stream, trace.words)
+        end
         command_stream = _prepare_command_streams(core, state, configuration, free_running)
         # Compile the exact callbacks before admitting the first model frame.
         frame_process === nothing || precompile(frame_process, (typeof(frame_stream),))
@@ -1074,6 +1103,13 @@ function prepare_pipewire_hil(
         if free_running !== nothing
             AlgorithmGraphs.adopt_hil_probe!(boundary, UInt64(1))
         end
+        _frame_state(state).frame_trace = trace
+        if trace !== nothing && free_running !== nothing
+            for receiver in free_running.receivers
+                receiver.received_ns = UInt64(0)
+            end
+        end
+        isnothing(trace) || _start_latency!(trace.latency, timing_clock)
         return prepared
     catch exception
         observation_stream = _applied_source_streams(applied_command_source)
@@ -1179,15 +1215,15 @@ end
 # One deadline covers the whole command set, including a missing final port.
 function _await_command_set(retry!::F, states::Tuple, sequence::UInt64, timeout_ns::UInt64,
                             idle_strategy=SimRunner.current_strategy(), deadline_ns=nothing) where {F}
-    start = time_ns()
+    start = _host_tick()
     retry_at = start
     while !all(state -> _sequence_complete(state.command_ready, sequence,
             "correction_command.sequence", false), states)
         _command_expired(deadline_ns) && return nothing
-        if time_ns() >= retry_at
-            retry!() === false || (retry_at = time_ns() + UInt64(1_000_000))
+        if _host_tick() >= retry_at
+            retry!() === false || (retry_at = _host_tick() + UInt64(1_000_000))
         end
-        time_ns() - start <= timeout_ns || throw(PipeWireHILError(
+        _host_tick() - start <= timeout_ns || throw(PipeWireHILError(
             "correction_command.sequence", "command set $sequence did not complete before the development timeout"))
         SimRunner.idle!(idle_strategy)
     end
@@ -1209,7 +1245,7 @@ function _reset_exchange_state!(states::NamedTuple)
 end
 
 function _wait_for_frame_driver(prepared::PreparedPipeWireHIL, idle_strategy=SimRunner.current_strategy())
-    start = time_ns()
+    start = _host_tick()
     frame_state = PipeWireAO.LibPipeWire.PW_STREAM_STATE_UNCONNECTED
     command_state = PipeWireAO.LibPipeWire.PW_STREAM_STATE_UNCONNECTED
     while true
@@ -1225,7 +1261,7 @@ function _wait_for_frame_driver(prepared::PreparedPipeWireHIL, idle_strategy=Sim
            driving
             return nothing
         end
-        time_ns() - start <= prepared.configuration.timeout_ns || throw(PipeWireHILError(
+        _host_tick() - start <= prepared.configuration.timeout_ns || throw(PipeWireHILError(
             "wfs_frame.driver",
             "HIL graph did not become ready; observed frame state " *
             "$frame_state, command state $command_state, and frame driving=$driving",
@@ -1306,17 +1342,17 @@ end
 function _await_sequence(sequence::Atomic{UInt64}, expected::UInt64, field::String,
                          timeout_ns::UInt64, allow_prior::Bool, retry!::F,
                          idle_strategy=SimRunner.current_strategy()) where {F}
-    start = time_ns()
+    start = _host_tick()
     retry_at = start
     while !_sequence_complete(sequence, expected, field, allow_prior)
-        now = time_ns()
+        now = _host_tick()
         if now >= retry_at
             # A pending native cycle can suppress a trigger attempt. Only an
             # issued trigger (or a health-only check) consumes the 1 ms retry
             # cadence; completion is still checked on every pass.
-            retry!() === false || (retry_at = time_ns() + UInt64(1_000_000))
+            retry!() === false || (retry_at = _host_tick() + UInt64(1_000_000))
         end
-        time_ns() - start <= timeout_ns || throw(PipeWireHILError(
+        _host_tick() - start <= timeout_ns || throw(PipeWireHILError(
             field,
             "sequence $expected did not complete before the development timeout",
         ))
@@ -1326,8 +1362,8 @@ function _await_sequence(sequence::Atomic{UInt64}, expected::UInt64, field::Stri
 end
 
 function _wait_for_exchange_poll!(idle_strategy)
-    start = time_ns()
-    while time_ns() - start < UInt64(1_000_000)
+    start = _host_tick()
+    while _host_tick() - start < UInt64(1_000_000)
         SimRunner.idle!(idle_strategy)
     end
     return nothing
@@ -1385,7 +1421,7 @@ timestamps on the exchange owner thread. It is invalidated on entry, and its
 generation/sequence are assigned only after successful command adoption.
 The optional `idle_strategy` controls the exchange owner's completion waits.
 
-An optional absolute `command_deadline_ns::UInt64` in the local `time_ns()` clock
+An optional absolute `command_deadline_ns::UInt64` in the local `Clocks.SystemNanoClock()` domain
 bounds waiting for the command set after frame publication and gates entry to
 adoption. It cannot interrupt frame production, native calls or adoption itself.
 An expired deadline returns `nothing` without adopting. If the frame has already
@@ -1399,6 +1435,11 @@ function exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver=nothin
         idle_strategy=SimRunner.current_strategy(),
         command_deadline_ns::Union{Nothing,UInt64}=nothing)
     return _exchange_frame!(prepared, model_time_driver, timing, idle_strategy, command_deadline_ns)
+end
+
+@inline function _publish_and_receive!(prepared, driver, timing, idle, deadline)
+    sequence = _step_and_publish_frame!(prepared, driver, timing, prepared.frame_loan, idle)
+    return sequence, _wait_for_commands(prepared, sequence, idle, deadline)
 end
 
 function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timing, idle_strategy, deadline_ns)
@@ -1423,8 +1464,16 @@ function _exchange_frame!(prepared::PreparedPipeWireHIL, model_time_driver, timi
         throw(PipeWireHILError("correction_command.sequence", "a prior command has not been adopted"))
 
     _command_expired(deadline_ns) && return nothing
-    sequence = _step_and_publish_frame!(prepared, model_time_driver, timing, prepared.frame_loan, idle_strategy)
-    received = _wait_for_commands(prepared, sequence, idle_strategy, deadline_ns)
+    trace = state.frame_trace
+    sequence, received = if trace === nothing
+        _publish_and_receive!(prepared, model_time_driver, timing, idle_strategy, deadline_ns)
+    else
+        try
+            _publish_and_receive!(prepared, model_time_driver, timing, idle_strategy, deadline_ns)
+        finally
+            _finish_lockstep!(trace, prepared.state)
+        end
+    end
     if received !== nothing
         _await_driver_cycle!(prepared, idle_strategy; deadline_ns)
     end
@@ -1528,8 +1577,11 @@ function _step_and_publish_frame!(prepared, model_time_driver, timing, ::Nothing
     else
         AlgorithmGraphs.step_hil_frame_at!(prepared.boundary, model_time_driver).sequence
     end
+    trace = state.frame_trace
+    acquired = trace === nothing ? UInt64(0) : _timing_tick(state)
     _exchange_timestamp!(timing, Val(:step_finished_ns))
     _require_new_frame_sequence(state, sequence)
+    trace === nothing || _acquired!(trace, state.acquisition_generation, sequence, acquired)
     exposure = _validated_exposure_record(state, prepared.acquisition_source, sequence)
     _stage_frame_transport!(state)
     _with_loop_access(prepared) do
@@ -1590,7 +1642,7 @@ function _step_and_publish_frame!(prepared, model_time_driver, timing, loan::Str
         end
         _await_driver_cycle!(prepared, idle_strategy)
     end
-    started = time_ns()
+    started = _host_tick()
     while true
         sequence = _with_loop_access(prepared) do
             stream = prepared.frame_stream
@@ -1603,7 +1655,7 @@ function _step_and_publish_frame!(prepared, model_time_driver, timing, loan::Str
             return nothing
         end
         sequence === nothing || return sequence
-        time_ns() - started <= prepared.configuration.timeout_ns || throw(PipeWireHILError(
+        _host_tick() - started <= prepared.configuration.timeout_ns || throw(PipeWireHILError(
             "wfs_frame", "no camera output loan became available before the development timeout",
         ))
         _await_driver_cycle!(prepared, idle_strategy)
@@ -1623,6 +1675,8 @@ function _step_into_camera_loan!(prepared, model_time_driver, timing, loan::Stre
         sequence = _fill_camera_loan!(prepared, model_time_driver, destination, timing)
         _require_new_frame_sequence(state, sequence)
         if _loan_first(model_time_driver)
+            trace = state.frame_trace
+            trace === nothing || _acquired!(trace, state.acquisition_generation, sequence, _timing_tick(state))
             _stage_exposure_record!(state, prepared.acquisition_source, sequence)
             _stage_command_context!(prepared.state)
             state.frame_ready[] = sequence
@@ -1671,6 +1725,10 @@ end
 function _clear_exchange_state!(state::ExchangeState)
     state.exposure_record = PipeWireExposureRecord(0, state.exposure_duration_ns)
     state.acquisition_generation += UInt64(1)
+    trace = state.frame_trace
+    if trace !== nothing && trace.latency !== nothing
+        @atomic trace.latency.current = _LatencyGeneration(state.acquisition_generation)
+    end
     state.frame_ready[] = _NO_SEQUENCE
     state.frame_published[] = _NO_SEQUENCE
     state.command_ready[] = _NO_SEQUENCE
@@ -1800,7 +1858,20 @@ function _close_pipewire_hil!(prepared)
     return nothing
 end
 
-Base.close(prepared::PreparedPipeWireHIL) = _close_pipewire_hil!(prepared)
+function Base.close(prepared::PreparedPipeWireHIL)
+    try
+        _close_pipewire_hil!(prepared)
+    finally
+        state = _frame_state(prepared.state)
+        trace = state.frame_trace
+        if trace !== nothing
+            # Free-running totals end at the last command collection.
+            # Teardown cannot distinguish a pending reply from a loss.
+            state.frame_trace = nothing
+            isnothing(trace.latency) || _stop_latency!(trace.latency)
+        end
+    end
+end
 
 _set_exchange_reference_clock!(state::ExchangeState,clock::MetadataClock) = (state.reference_clock=clock;state)
 _set_exchange_reference_clock!(states::NamedTuple,clock::MetadataClock) = foreach(state -> _set_exchange_reference_clock!(state,clock),values(states))

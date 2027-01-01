@@ -104,11 +104,13 @@ _clear_array_receipt!(receipt)=_set_array_receipt!(receipt,0,0,nothing,nothing,0
 
 # One owned row-major slot; sole caller serializes stage/drain and lifecycle.
 # The callback and caller only try the slot once and never wait for each other.
-mutable struct ArrayStreamState{T}
+mutable struct ArrayStreamState{T,Clock<:Clocks.AbstractNanoClock}
     values::Vector{T}
     busy::Atomic{Bool}
     pending::Bool
     receipt::_ArrayReceipt
+    received_ns::Union{Nothing,UInt64}
+    const timing_clock::Clock
     identity::Union{Nothing,AcquisitionIdentity}
     publication_sequence::UInt64
     dropped::Atomic{UInt64}
@@ -116,9 +118,10 @@ mutable struct ArrayStreamState{T}
     rejected::Atomic{UInt64}
     failed::Atomic{Bool}
 end
-function ArrayStreamState(count::Int, ::Type{T}) where {T}
+function ArrayStreamState(count::Int, ::Type{T},
+    timing_clock::Clocks.AbstractNanoClock=Clocks.SystemNanoClock()) where {T}
     return ArrayStreamState(
-        zeros(T, count), Atomic{Bool}(false), false, _ArrayReceipt(), nothing, UInt64(0),
+        zeros(T, count), Atomic{Bool}(false), false, _ArrayReceipt(), nothing, timing_clock, nothing, UInt64(0),
         Atomic{UInt64}(0), Atomic{UInt64}(0), Atomic{UInt64}(0), Atomic{Bool}(false),
     )
 end
@@ -189,8 +192,8 @@ function _unpack_array!(array::Array{T,N}, values::Vector{T}) where {T,N}
     return array
 end
 
-struct ArrayStreamProcess{B,R<:Tuple,T}
-    state::ArrayStreamState{T}
+struct ArrayStreamProcess{B,R<:Tuple,T,Clock}
+    state::ArrayStreamState{T,Clock}
     buffer::B
     input::Bool
     stride::Int
@@ -233,6 +236,7 @@ function _write_array!(process)
 end
 function _read_array!(process)
     buffer, state = process.buffer, process.state
+    received = state.received_ns === nothing ? nothing : _timing_tick(state)
     header = buffer_header(buffer)
     properties = metadata_records(buffer)
     data = buffer_data(buffer)
@@ -264,10 +268,14 @@ function _read_array!(process)
     optical=optical_classification(properties)
     stamp=reference_timestamp(properties)
     # Inline admission here so the optional facts do not box at a dynamic call.
-    if identity===nothing
-        return @inline _accept_array!(state,values,nothing,header.pts,duration,trigger,optical,classification!==nothing,stamp,header.sequence)
+    accepted = @inline _accept_array!(state, values, identity, header.pts, duration, trigger,
+        optical, classification !== nothing, stamp, header.sequence)
+    # Only the free-running HIL sink opts in. Its owner holds the loop lock
+    # while draining, so the stamp and accepted copy refer to the same frame.
+    if accepted && received !== nothing
+        state.received_ns = received
     end
-    return @inline _accept_array!(state,values,identity,header.pts,duration,trigger,optical,classification!==nothing,stamp,header.sequence)
+    return accepted
 end
 function (process::ArrayStreamProcess)(stream)
     state = process.state

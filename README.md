@@ -124,6 +124,68 @@ exposure, close the exchange before reusing its storage. This interface
 does not pace a detector or enable multiple outstanding exposures.
 The default `row_blocks=1` keeps the existing whole-frame boundary.
 
+### Monitor WFS acquisition through command receipt
+
+With matching PipeWireAO.jl and native libraries, `prepare_pipewire_hil`
+records each matched WFS duration in a fixed-range HdrHistogram by default.
+Pass `profile=false` to turn off both recording and detailed frame tracing.
+Explicit `profile=true` requires the latency snapshot API. The exchange
+owner records into an interval recorder. Every 200 ms a Julia task merges
+completed HDR intervals into generation totals and rolling 10 s and 60 s
+histograms. It retains occupied HDR buckets for subtraction and expires
+whole intervals by monotonic end time, including while idle. A window edge
+can include an extra interval. Delays in the task can widen that interval.
+Percentiles retain three significant digits and the maximum is exact.
+The reader also publishes up to eight recent, disjoint HDR intervals in the
+same latency buffer. The viewer can group occupied buckets into linear
+latency bins. A batch has room for 2,048 words of interval data. Older
+intervals drop first and a single oversized interval carries only counters.
+An older SDK still receives the rolling or cumulative summaries it supports,
+with logarithmic display bins.
+
+Leave the main thread available for Julia timers. Run a busy
+exchange loop on a worker, e.g. with `julia -t4,1` and
+`fetch(Threads.@spawn :default run_simulation())`. If the main thread
+doesn't yield, recording continues but live updates may stall.
+When preparing the exchange on a default worker with an interactive pool,
+the histogram reader runs on that pool. For a pinned deployment with
+`-t4,1`, place the single interactive thread on a background CPU separate
+from the exchange owner. The reader shares that thread with Julia timers.
+The launcher controls CPU affinity. Starting the process under a single-CPU
+mask can leave both threads on the same CPU.
+
+The PipeWire main loop forwards snapshots to the core's profiler while
+subscribed. Open **Workspace → Profiling → Latency heatmap** in the GUI and choose
+**Latency only** in Settings. In the TUI, press **O** on the Graph page.
+The bridge uses the same subscription. No trace directory, separate port
+or name matching is required.
+
+The `timing_clock` keyword accepts a `Clocks.AbstractNanoClock`. The
+default `Clocks.SystemNanoClock()` supplies host monotonic nanoseconds for
+acquisition, Header PTS and every command port. A test can pass one
+`Clocks.CachedNanoClock(100)` and advance it at each event. Use positive
+ticks in the same time domain across all ports. An unchanged cached value
+can hide the entire interval. Timeout checks use the live system clock.
+
+Pass `trace_frames=true` or set `PIPEWIREAO_TRACE_FRAMES=1` before
+preparing the exchange to also retain detailed outcomes in a 16,384-entry
+ring. If unset, frame tracing follows `PIPEWIREAO_TRACE_STAGES=1`. This
+allows a controller and simulator to enable detail together or separately.
+The default monitor allocates no trace ring. A slow viewer can miss
+trace events without losing counts from the cumulative histogram.
+
+The start is software availability of the WFS data, after the simulator
+fills the frame or first row block. The intermediate timestamp is the
+terminal buffer publication stamp, accepted only after successful queueing.
+The end is receipt of the last validated command port for that acquisition.
+All three use host monotonic time. These endpoints exclude detector
+exposure and physical mirror response. A missing command has no latency
+sample. Lockstep closes the record at exchange exit. Free-running mode
+tracks up to 64 outstanding acquisitions, closing older ones on a newer
+complete command or eviction. Totals end at the last collection step.
+Reset and close cancel unresolved exposures without marking them missing.
+The live display can lag by a refresh interval at shutdown.
+
 ### Lab exposures in a running session
 
 A managed lockstep plant with applied-command observation and a declared
@@ -141,7 +203,8 @@ during lab exposures and holds both models in memory.
 
 ### Continue a lockstep exchange after a missed command deadline
 
-A lockstep owner can give `exchange_frame!` an absolute `time_ns()` deadline.
+A lockstep owner can give `exchange_frame!` an absolute deadline in the
+`Clocks.SystemNanoClock()` domain.
 If it returns `nothing` after publishing a frame, the owner can discard the
 pending response in its scientific boundary and retire that frame in the
 transport. The next exchange uses the previous active command set.

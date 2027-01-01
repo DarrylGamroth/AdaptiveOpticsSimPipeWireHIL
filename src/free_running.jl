@@ -5,6 +5,7 @@ mutable struct FreeRunningCommandSet{V}
     pts::Int64
     values::V
     present::BitVector
+    received_ns::UInt64
 end
 
 mutable struct FreeRunningAcquisition{R,S}
@@ -22,12 +23,12 @@ function _prepare_free_running(boundary::AlgorithmGraphs.PreparedGraphCalibratio
     identity = AcquisitionIdentity(source.acquisition_domain, source.acquisition_generation, 0)
     ports = _command_states(states)
     receivers = map(ports) do port
-        receiver = ArrayStreamState(length(port.command), Float32)
+        receiver = ArrayStreamState(length(port.command), Float32, port.timing_clock)
         receiver.identity = identity
         receiver
     end
     pending = [FreeRunningCommandSet(UInt64(0), Int64(0),
-        map(port -> zero(port.command), ports), falses(length(ports))) for _ in 1:8]
+        map(port -> zero(port.command), ports), falses(length(ports)), UInt64(0)) for _ in 1:8]
     return FreeRunningAcquisition(receivers, pending, UInt64(0), UInt64(0), UInt64(0))
 end
 
@@ -35,6 +36,8 @@ _command_receiver(acquisition::FreeRunningAcquisition, index) = acquisition.rece
 
 function _collect_free_running_commands!(acquisition, states)
     source = _frame_state(states)
+    trace = source.frame_trace
+    trace === nothing || _sync_publication!(trace, source)
     for (i, (receiver, port)) in enumerate(zip(acquisition.receivers, _command_states(states)))
         receiver.failed[] && throw(PipeWireHILError("correction_command", "command stream failed"))
         receiver.pending || continue
@@ -50,6 +53,7 @@ function _collect_free_running_commands!(acquisition, states)
         if slot.sequence < identity.sequence
             slot.sequence = identity.sequence
             slot.pts = receipt.pts
+            slot.received_ns = 0
             fill!(slot.present, false)
         end
         all(value -> isfinite(value * port.command_scale), receiver.values) ||
@@ -57,6 +61,13 @@ function _collect_free_running_commands!(acquisition, states)
         _unpack_array!(slot.values[i], receiver.values)
         slot.values[i] .*= port.command_scale
         slot.present[i] = true
+        if trace !== nothing
+            slot.received_ns = max(slot.received_ns, something(receiver.received_ns, UInt64(0)))
+            if all(slot.present)
+                # An older incomplete set can no longer be adopted.
+                _finish_through!(trace, identity.sequence, slot.received_ns)
+            end
+        end
     end
     latest = nothing
     for slot in acquisition.pending
@@ -114,7 +125,13 @@ function step_free_running!(prepared::PreparedPipeWireHIL, driver=nothing)
         AlgorithmGraphs.step_hil_exposure_at!(prepared.boundary, driver).sequence
     end
     state = _frame_state(prepared.state)
+    trace = state.frame_trace
+    acquired = trace === nothing ? UInt64(0) : _timing_tick(state)
     _with_loop_access(prepared) do
+        if trace !== nothing
+            _sync_publication!(trace, state)
+            _acquired!(trace, state.acquisition_generation, sequence, acquired)
+        end
         state.frame_ready[] != state.frame_published[] && (acquisition.dropped_frames += 1)
         _stage_exposure_record!(state, prepared.acquisition_source, sequence)
         _stage_frame_transport!(state)
@@ -160,6 +177,13 @@ function _reset_free_running!(prepared, driver, idle_strategy)
             AlgorithmGraphs.reset_hil_boundary!(prepared.boundary)
         else
             AlgorithmGraphs.reset_hil_boundary!(prepared.boundary, driver)
+        end
+        trace = source.frame_trace
+        if trace !== nothing
+            # A reset cancels outstanding exposures. A command can still
+            # be waiting for collection in a receiver slot.
+            trace.count = 0
+            trace.head = 1
         end
         foreach(_clear_exchange_state!, _command_states(prepared.state))
         identity = AcquisitionIdentity(source.acquisition_domain, source.acquisition_generation, 0)
