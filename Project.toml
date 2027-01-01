@@ -1,6 +1,6 @@
 name = "AdaptiveOpticsSimPipeWireHIL"
 uuid = "355e2bce-7765-4934-ac1c-873e1c98ec3d"
-version = "0.6.7"
+version = "0.6.8"
 authors = ["Darryl Gamroth"]
 
 [deps]
@@ -33,7 +33,7 @@ CUDA = "6.5.1"
 FITSIO = "0.17"
 HdrHistogram = "0.4"
 JSON = "1"
-PipeWireAO = "0.10"
+PipeWireAO = "0.10.2"
 PipeWireAO_jll = "5"
 PipeWireAORTC = "0.10.5"
 Profile = "1"
