@@ -29,9 +29,20 @@
             status = free_running_status(prepared)
             @test 0 < status.applied_sequence <= callback.received[]
             @test status.applied_updates == 1
+            trace = adapter._frame_state(prepared.state).frame_trace
+            if trace !== nothing
+                latency = @atomic trace.latency.current
+                @test latency.sequence == status.applied_sequence
+                @test 0 < latency.acquired <= latency.receipt
+                @test latency.received + latency.missing == status.applied_sequence
+            end
             @test hil_frame_buffer(boundary) == Float32[46, 198, 124]
 
             reset_pipewire_hil!(prepared)
+            if trace !== nothing
+                @test trace.count == 0
+                @test latency.received + latency.missing == status.applied_sequence
+            end
             @test frame_acquisition_generation(prepared) == 2
             @test free_running_status(prepared) ==
                 (; frames=0, dropped_frames=0, pending=false, applied_sequence=0, applied_updates=0)

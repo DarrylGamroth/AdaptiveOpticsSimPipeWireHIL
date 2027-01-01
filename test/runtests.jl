@@ -14,6 +14,7 @@ using Test
     include("command_fixtures.jl")
     include("acquisition.jl")
     include("exchange.jl")
+    include("frame_trace.jl")
     include("applied_command.jl")
     include("image_source.jl")
     include("array_streams.jl")

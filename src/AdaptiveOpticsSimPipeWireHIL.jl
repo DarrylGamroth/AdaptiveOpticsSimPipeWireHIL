@@ -8,6 +8,7 @@ Numerical models remain in AOS; callers retain session admission and controls.
 module AdaptiveOpticsSimPipeWireHIL
 
 using Base.Threads: Atomic
+import Clocks
 using AdaptiveOpticsSim: AlgorithmGraphs
 using AdaptiveOpticsSim.AlgorithmGraphs: adopt_hil_command!
 using AdaptiveOpticsSim.AlgorithmGraphs: hil_command_buffer, hil_frame_buffer
@@ -48,6 +49,8 @@ include("validation.jl")
 include("completion.jl")
 include("model_time.jl")
 include("acquisition.jl")
+include("latency.jl")
+include("frame_trace.jl")
 include("exchange.jl")
 include("applied_command.jl")
 include("source_channels.jl")
